@@ -6,7 +6,8 @@ from typing import Generic, TypeVar
 
 
 T = TypeVar("T")
-DEFAULT_PAGE_SIZE = 100
+PAGE_SIZE_OPTIONS = (25, 50, 75, 100)
+DEFAULT_PAGE_SIZE = PAGE_SIZE_OPTIONS[0]
 
 
 @dataclass(frozen=True)
@@ -63,3 +64,4 @@ class HistoryQuery:
     task_type: str | None = None
     start_date: date | None = None
     end_date: date | None = None
+    operator_id: int | None = None

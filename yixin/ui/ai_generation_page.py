@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Sequence
 
-from PySide6.QtCore import QTimer, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
@@ -34,6 +34,7 @@ from ..collaboration.shared_paths import SharedPathResolver
 from ..collaboration.types import (
     ATTEMPT_SUCCEEDED,
     PROJECT_STATUS_LABELS,
+    PROJECT_TASK_TYPE_LABELS,
     TASK_AWAITING_ACCEPTANCE,
     TASK_APPROVED,
     TASK_SKIPPED,
@@ -195,7 +196,7 @@ class AIGenerationPage(BatchDressPage):
         self.task_search_edit.setFixedWidth(180)
         title_row.addWidget(self.task_search_edit)
         self.task_selector = QComboBox()
-        self.task_selector.setMinimumWidth(420)
+        self.task_selector.setMinimumWidth(520)
         title_row.addWidget(self.task_selector)
         self.task_refresh_button = QPushButton("刷新")
         self.task_refresh_button.setObjectName("SecondaryButton")
@@ -538,16 +539,15 @@ class AIGenerationPage(BatchDressPage):
         self.task_selector.clear()
         self.task_selector.addItem("请选择主任务", None)
         for project in projects:
-            urgent_prefix = "【加急】" if project.is_urgent else ""
-            label = (
-                f"{urgent_prefix}{project.project_code} · "
-                f"{project.product_code or project.name}"
-                f" · 子任务 {project.approved_count}/{project.task_count}"
-                f" · {PROJECT_STATUS_LABELS.get(project.status, project.status)}"
-            )
             self.task_selector.addItem(
-                label,
+                self._project_selector_label(project),
                 ("project", project.id),
+            )
+            index = self.task_selector.count() - 1
+            self.task_selector.setItemData(
+                index,
+                self._project_selector_tooltip(project),
+                Qt.ItemDataRole.ToolTipRole,
             )
         if forced_id is not None:
             task = self._generation_tasks_by_id.get(forced_id)
@@ -568,6 +568,51 @@ class AIGenerationPage(BatchDressPage):
             self._clear_generation_editor()
         else:
             self._selection_changed()
+
+    @staticmethod
+    def _project_progress_text(project: ProjectRecord) -> str:
+        if project.task_count:
+            return (
+                f"子任务 {project.approved_count}/{project.task_count}"
+            )
+        return "未拆分"
+
+    def _project_selector_label(self, project: ProjectRecord) -> str:
+        prefix = "【加急】" if project.is_urgent else ""
+        fields = [
+            PROJECT_TASK_TYPE_LABELS.get(
+                project.task_type,
+                project.task_type,
+            ),
+            project.product_code or project.name,
+        ]
+        if project.project_name:
+            fields.append(project.project_name)
+        fields.append(self._project_progress_text(project))
+        return prefix + " · ".join(str(value) for value in fields)
+
+    @staticmethod
+    def _project_selector_tooltip(project: ProjectRecord) -> str:
+        note = (project.note or "").strip() or "无"
+        return "\n".join(
+            (
+                f"任务编码：{project.project_code}",
+                f"运营：{project.owner_name or '-'}",
+                f"制作人员：{project.assignee_names or '未分配'}",
+                "类型："
+                + PROJECT_TASK_TYPE_LABELS.get(
+                    project.task_type,
+                    project.task_type,
+                ),
+                "状态："
+                + PROJECT_STATUS_LABELS.get(
+                    project.status,
+                    project.status,
+                ),
+                f"子任务：{AIGenerationPage._project_progress_text(project)}",
+                f"备注：{note}",
+            )
+        )
 
     def _apply_note_style(self, has_note: bool) -> None:
         if has_note:
@@ -708,8 +753,9 @@ class AIGenerationPage(BatchDressPage):
             self.provider_combo.setCurrentIndex(index)
         urgent_text = " · 加急款" if project.is_urgent else ""
         self.task_status_label.setText(
-            f"{PROJECT_STATUS_LABELS.get(project.status, project.status)}"
-            f" · 子任务 {project.approved_count}/{project.task_count}"
+            f"{PROJECT_TASK_TYPE_LABELS.get(project.task_type, project.task_type)}"
+            f" · {PROJECT_STATUS_LABELS.get(project.status, project.status)}"
+            f" · {self._project_progress_text(project)}"
             f" · 服装 {len(self.garment_assets)}"
             f" · 模特 {len(self.person_assets)}"
             f"{urgent_text}"
@@ -830,8 +876,11 @@ class AIGenerationPage(BatchDressPage):
             self.task_status_label.setText("尚未选择")
             return
         completed, total = self.project_progress.get(task.project_id, (0, 0))
+        progress = (
+            f"主任务 {completed}/{total}" if total else "主任务未拆分"
+        )
         self.task_status_label.setText(
-            f"主任务 {completed}/{total} · "
+            f"{progress} · "
             f"{TASK_STATUS_LABELS.get(task.status, task.status)}"
         )
 

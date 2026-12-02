@@ -31,11 +31,17 @@ if HAS_PYSIDE:
     from yixin.collaboration.pending_results import save_pending_manifest
     from yixin.collaboration.reports import aggregate_report
     from yixin.collaboration.reports import ReportTaskRow
+    from yixin.collaboration.reports import (
+        REPORT_DATE_CREATED,
+        REPORT_DATE_PROJECT_COMPLETED,
+        REPORT_DATE_TASK_COMPLETED,
+    )
     from yixin.collaboration.shared_paths import SharedPathResolver
     from yixin.collaboration.types import (
         ATTEMPT_QUEUED,
         ATTEMPT_SUCCEEDED,
         ROLE_ADMIN,
+        ROLE_AI,
         ROLE_OPERATIONS,
         ApiProvider,
         AuthUser,
@@ -60,6 +66,7 @@ if HAS_PYSIDE:
     from yixin.paths import AppPaths
     from yixin.security import SecretStore
     from yixin.storage import FileStore
+    from yixin.time_utils import utc_naive_to_local
     from yixin.ui.admin_page import (
         AddUserDialog,
         AdminPage,
@@ -70,6 +77,7 @@ if HAS_PYSIDE:
     from yixin.ui.components import FilterBar
     from yixin.ui.dialogs import SettingsDialog
     from yixin.ui.main_window import MainWindow, TopNavigation
+    from yixin.ui.pagination_bar import PaginationBar
     from yixin.ui.reports_page import ReportsPage
     from yixin.ui.submission_list_page import SubmissionListPage
     from yixin.ui.unified_history_page import (
@@ -99,6 +107,7 @@ class FakeCentralRepository:
         self.generation_requests = []
         self.source_updates = []
         self.project_attempt_history = []
+        self.project_attempt_operators = []
         self.attempt_results = {}
         self.tasks_by_id = {}
         self.user_updates = []
@@ -113,12 +122,17 @@ class FakeCentralRepository:
         self.replaced_results = []
         self.confirmed_results = []
         self.report_result = None
+        self.report_assignees = []
         self.submission_projects = []
         self.listing_confirmations = []
         self.generation_projects = []
         self.project_assets_by_id = {}
         self.project_splits = []
         self.skipped_projects = []
+        self.project_metadata_updates = []
+        self.cancelled_projects = []
+        self.projects_by_id = {}
+        self.project_tasks_by_id = {}
 
     def replace_attempt_result(self, attempt_id, result_id, _actor, **kwargs):
         self.replaced_results.append((attempt_id, result_id, kwargs))
@@ -144,6 +158,27 @@ class FakeCentralRepository:
 
     def update_project(self, *_args):
         pass
+
+    def get_project(self, project_id):
+        return self.projects_by_id.get(int(project_id))
+
+    def update_project_metadata(
+        self,
+        project_id,
+        actor,
+        *,
+        task_type=None,
+        note=None,
+    ):
+        self.project_metadata_updates.append(
+            (project_id, actor, task_type, note)
+        )
+
+    def cancel_project(self, project_id, actor):
+        self.cancelled_projects.append((project_id, actor))
+
+    def remaining_urgent_quota_for_owner(self, _owner_id, _day):
+        return 3
 
     def list_projects(self, **_kwargs):
         return []
@@ -224,8 +259,8 @@ class FakeCentralRepository:
     def set_project_urgent(self, project_id, actor, urgent):
         self.project_urgent_updates.append((project_id, actor, urgent))
 
-    def list_project_tasks(self, _project_id):
-        return []
+    def list_project_tasks(self, project_id):
+        return list(self.project_tasks_by_id.get(int(project_id), []))
 
     def list_board_tasks(self, _actor, **_kwargs):
         return []
@@ -267,6 +302,23 @@ class FakeCentralRepository:
     def get_task(self, task_id):
         return self.tasks_by_id.get(task_id)
 
+    def list_project_attempt_operators(self, _actor):
+        if self.project_attempt_operators:
+            return list(self.project_attempt_operators)
+        options = {}
+        for row in self.project_attempt_history:
+            operator_id = row.get("operator_id")
+            if operator_id is None:
+                continue
+            options.setdefault(
+                int(operator_id),
+                str(row.get("operator_name") or ""),
+            )
+        return [
+            {"operator_id": operator_id, "operator_name": name}
+            for operator_id, name in options.items()
+        ]
+
     def list_project_attempt_history(self, _actor, **_kwargs):
         return list(self.project_attempt_history)
 
@@ -275,6 +327,9 @@ class FakeCentralRepository:
 
     def list_users(self, role=None):
         return []
+
+    def list_report_assignees(self, _actor):
+        return self.report_assignees
 
     def update_user(self, actor, user_id, **kwargs):
         self.user_updates.append((actor, user_id, kwargs))
@@ -565,6 +620,30 @@ class CollaborationPageTests(unittest.TestCase):
         for page in (create, records, admin):
             page.deleteLater()
 
+    def test_pagination_bar_defaults_and_page_size_switch(self) -> None:
+        bar = PaginationBar()
+        self.assertEqual(bar.page_size, 25)
+        self.assertEqual(
+            [
+                bar.page_size_combo.itemData(index)
+                for index in range(bar.page_size_combo.count())
+            ],
+            [25, 50, 75, 100],
+        )
+        changes: list[int] = []
+        bar.page_size_changed.connect(changes.append)
+        bar.set_result(120, 3, 50)
+        self.assertEqual(bar.page_size, 50)
+        self.assertEqual(bar.page_size_combo.currentData(), 50)
+        self.assertEqual(changes, [])
+        bar.page_size_combo.setCurrentIndex(
+            bar.page_size_combo.findData(75)
+        )
+        self.assertEqual(changes, [75])
+        self.assertEqual(bar.page_size, 75)
+        self.assertEqual(bar.page, 1)
+        bar.deleteLater()
+
     def test_ai_submit_removes_pair_controls_and_enlarges_assets(self) -> None:
         page = TaskCreatePage(
             self.repository,
@@ -692,6 +771,174 @@ class CollaborationPageTests(unittest.TestCase):
         )
         page.deleteLater()
 
+    def test_submission_manage_buttons_respect_claim_and_role(self) -> None:
+        submitted = replace(
+            make_project("submitted"),
+            assignee_id=None,
+            assignee_names="",
+            approved_count=0,
+            awaiting_count=0,
+        )
+        claimed = replace(
+            submitted,
+            assignee_id=4,
+            assignee_names="AI小周",
+        )
+        completed = replace(make_project("completed"))
+
+        def build(project, actor=None):
+            self.repository.submission_projects = [project]
+            return SubmissionListPage(
+                self.repository,
+                self.resolver,
+                actor or self.actor,
+                "records",
+            )
+
+        page = build(submitted)
+        self.assertTrue(page.edit_button.isEnabled())
+        self.assertTrue(page.edit_assets_button.isEnabled())
+        self.assertTrue(page.cancel_task_button.isEnabled())
+        page.deleteLater()
+
+        page = build(claimed)
+        self.assertTrue(page.edit_button.isEnabled())
+        self.assertFalse(page.edit_assets_button.isEnabled())
+        self.assertTrue(page.cancel_task_button.isEnabled())
+        page.deleteLater()
+
+        page = build(completed)
+        self.assertFalse(page.edit_button.isEnabled())
+        self.assertFalse(page.edit_assets_button.isEnabled())
+        self.assertFalse(page.cancel_task_button.isEnabled())
+        page.deleteLater()
+
+        owner = AuthUser(3, "op", "运营小林", ROLE_OPERATIONS)
+        page = build(claimed, owner)
+        self.assertFalse(page.cancel_task_button.isEnabled())
+        self.assertIn("管理员", page.cancel_task_button.toolTip())
+        page.deleteLater()
+
+        other = replace(submitted, owner_id=99)
+        page = build(other, owner)
+        self.assertFalse(page.edit_button.isEnabled())
+        page.deleteLater()
+
+    def test_submission_edit_and_cancel_actions(self) -> None:
+        project = replace(
+            make_project("submitted"),
+            assignee_id=None,
+            assignee_names="",
+            approved_count=0,
+            awaiting_count=0,
+            owner_id=self.actor.id,
+            task_type="normal",
+            note="旧备注",
+            is_urgent=False,
+        )
+        self.repository.submission_projects = [project]
+        page = SubmissionListPage(
+            self.repository,
+            self.resolver,
+            self.actor,
+            "records",
+        )
+        changed: list[int] = []
+        assets: list[object] = []
+        page.projects_changed.connect(lambda: changed.append(1))
+        page.edit_assets_requested.connect(assets.append)
+
+        class FakeEditDialog:
+            def __init__(self, **_kwargs):
+                pass
+
+            def exec(self):
+                return QDialog.DialogCode.Accepted
+
+            def task_type(self):
+                return "buyer_show"
+
+            def note(self):
+                return "新备注"
+
+            def is_urgent(self):
+                return False
+
+        with patch(
+            "yixin.ui.submission_list_page.ProjectEditDialog",
+            FakeEditDialog,
+        ):
+            page._edit_project_info()
+        self.assertEqual(
+            self.repository.project_metadata_updates,
+            [(project.id, self.actor, "buyer_show", "新备注")],
+        )
+        self.assertEqual(changed, [1])
+
+        page._request_edit_assets()
+        self.assertEqual([item.id for item in assets], [project.id])
+
+        with patch(
+            "yixin.ui.submission_list_page.QMessageBox.question",
+            return_value=QMessageBox.StandardButton.Yes,
+        ):
+            page._cancel_project()
+        self.assertEqual(
+            self.repository.cancelled_projects,
+            [(project.id, self.actor)],
+        )
+        self.assertEqual(changed, [1, 1])
+        page.deleteLater()
+
+    def test_task_create_prepare_project_edit_prefills_target(self) -> None:
+        write_task_images(self.root)
+        project = replace(
+            make_project("submitted"),
+            assignee_id=None,
+            assignee_names="",
+            approved_count=0,
+            awaiting_count=0,
+            task_type="buyer_show",
+            note="原备注",
+            is_urgent=True,
+        )
+        self.repository.projects_by_id[project.id] = project
+        page = TaskCreatePage(
+            self.repository,
+            self.resolver,
+            self.actor,
+            auto_load=False,
+        )
+        page.prepare_project_edit(project)
+        self.assertEqual(
+            page.project_combo.currentData(),
+            ("internal", "春季项目"),
+        )
+        self.assertTrue(page.account_path.text().endswith("1.2"))
+        self.assertEqual(page.current_state.product_code, "123")
+        self.assertEqual(page.current_state.task_type, "buyer_show")
+        self.assertEqual(page.current_state.note, "原备注")
+        self.assertTrue(page.current_state.is_urgent)
+        self.assertEqual(
+            page.current_state.existing_tasks[0].id,
+            project.id,
+        )
+        page.deleteLater()
+
+        self.repository.projects_by_id[project.id] = replace(
+            project,
+            assignee_id=4,
+        )
+        second = TaskCreatePage(
+            self.repository,
+            self.resolver,
+            self.actor,
+            auto_load=False,
+        )
+        with self.assertRaises(ValueError):
+            second.prepare_project_edit(project)
+        second.deleteLater()
+
     def _project_assets_for(self, task):
         return task.garment_assets + (
             ProjectAssetInput(
@@ -782,7 +1029,7 @@ class CollaborationPageTests(unittest.TestCase):
         queries = []
         self.repository.list_assignment_projects_page = (
             lambda _actor, query, page: (
-                queries.append(query)
+                queries.append((query, page))
                 or PageResult(
                     [project],
                     1,
@@ -816,6 +1063,11 @@ class CollaborationPageTests(unittest.TestCase):
                 break
             QTest.qWait(10)
         self.assertTrue(loaded)
+        self.assertEqual(
+            page.project_table.horizontalHeaderItem(2).text(),
+            "类型",
+        )
+        self.assertEqual(page.project_table.item(0, 2).text(), "普通")
         self.assertIn("共 1 条", page.project_pagination.summary.text())
         self.assertEqual(
             page.project_filter.currentText(),
@@ -835,7 +1087,18 @@ class CollaborationPageTests(unittest.TestCase):
             if len(queries) >= 2:
                 break
             QTest.qWait(10)
-        self.assertIs(queries[-1].is_urgent, True)
+        self.assertIs(queries[-1][0].is_urgent, True)
+        self.assertEqual(queries[-1][1].page_size, 25)
+        page.project_pagination.page_size_combo.setCurrentIndex(
+            page.project_pagination.page_size_combo.findData(50)
+        )
+        for _ in range(100):
+            self.app.processEvents()
+            if queries[-1][1].page_size == 50:
+                break
+            QTest.qWait(10)
+        self.assertEqual(queries[-1][1].page, 1)
+        self.assertEqual(queries[-1][1].page_size, 50)
         page.deleteLater()
 
     def test_ai_generation_page_loads_project_and_toggles_skip(self) -> None:
@@ -874,7 +1137,23 @@ class CollaborationPageTests(unittest.TestCase):
         )
         page.refresh()
         self.assertEqual(page.task_selector.count(), 2)
-        self.assertIn("【加急】", page.task_selector.itemText(1))
+        selector_text = page.task_selector.itemText(1)
+        self.assertIn("【加急】", selector_text)
+        self.assertIn("普通", selector_text)
+        self.assertIn("123", selector_text)
+        self.assertIn("春季项目", selector_text)
+        tooltip = page.task_selector.itemData(
+            1,
+            Qt.ItemDataRole.ToolTipRole,
+        )
+        self.assertIn("任务编码", tooltip)
+        self.assertIn("运营", tooltip)
+        unstarted = replace(project, task_count=0, approved_count=0)
+        self.assertIn(
+            "未拆分",
+            page._project_selector_label(unstarted),
+        )
+        self.assertIn("未拆分", page._project_progress_text(unstarted))
         self.assertIn("加急款", page.task_status_label.text())
         self.assertEqual(len(page.garment_assets), 2)
         self.assertEqual(len(page.person_assets), 1)
@@ -2651,12 +2930,40 @@ class CollaborationPageTests(unittest.TestCase):
         )
         report = aggregate_report([row])
         self.repository.report_result = report
+        self.repository.report_assignees = [
+            AuthUser(8, "ai01", "制作A", ROLE_AI)
+        ]
         page = ReportsPage(
             self.repository,
             self.actor,
             auto_load=False,
         )
+        self.assertEqual(page.date_basis.count(), 3)
+        self.assertEqual(
+            [
+                page.date_basis.itemData(index)
+                for index in range(page.date_basis.count())
+            ],
+            [
+                REPORT_DATE_PROJECT_COMPLETED,
+                REPORT_DATE_TASK_COMPLETED,
+                REPORT_DATE_CREATED,
+            ],
+        )
+        page._refresh_options()
+        self.assertEqual(
+            page.user_filter.itemText(1),
+            "制作A · AI 制作",
+        )
         page._render_report(report)
+        self.assertEqual(
+            page.metric_cards["completed_tasks"].value_label.text(),
+            "1 个",
+        )
+        self.assertEqual(
+            page.metric_cards["project_completion"].value_label.text(),
+            "—",
+        )
         self.assertEqual(
             page.metric_cards["final_images"].value_label.text(),
             "2 张",
@@ -3051,7 +3358,8 @@ class CollaborationPageTests(unittest.TestCase):
                 break
             QTest.qWait(10)
         self.assertEqual(page.project_table.rowCount(), 1)
-        self.assertEqual(project_queries[0][1].page_size, 100)
+        self.assertEqual(project_queries[0][1].page_size, 25)
+        self.assertEqual(page.project_pagination.page_size, 25)
         self.assertIn("共 125 条", page.project_pagination.summary.text())
         page.project_pagination.next_button.click()
         for _ in range(100):
@@ -3083,6 +3391,16 @@ class CollaborationPageTests(unittest.TestCase):
             query.start_date,
             date.today() - timedelta(days=6),
         )
+        page.project_pagination.page_size_combo.setCurrentIndex(
+            page.project_pagination.page_size_combo.findData(75)
+        )
+        for _ in range(100):
+            self.app.processEvents()
+            if project_queries[-1][1].page_size == 75:
+                break
+            QTest.qWait(10)
+        self.assertEqual(project_queries[-1][1].page, 1)
+        self.assertEqual(project_queries[-1][1].page_size, 75)
         page.deleteLater()
 
     def test_submission_page_ignores_stale_async_response(self) -> None:
@@ -3548,12 +3866,17 @@ class CollaborationPageTests(unittest.TestCase):
         }
         self.repository.tasks_by_id[task.id] = task
         self.repository.attempt_results[80] = [result]
+        project_pages = []
+        local_pages = []
         self.repository.list_project_attempt_history_page = (
-            lambda _actor, _query, page: PageResult(
-                [row],
-                1,
-                page.page,
-                page.page_size,
+            lambda _actor, _query, page: (
+                project_pages.append(page)
+                or PageResult(
+                    [row],
+                    1,
+                    page.page,
+                    page.page_size,
+                )
             )
         )
         self.repository.list_access_project_names = (
@@ -3564,11 +3887,14 @@ class CollaborationPageTests(unittest.TestCase):
         database = Database(paths.database)
         database.initialize()
         database.list_tasks_page = (
-            lambda _query, page: PageResult(
-                [],
-                0,
-                page.page,
-                page.page_size,
+            lambda _query, page: (
+                local_pages.append(page)
+                or PageResult(
+                    [],
+                    0,
+                    page.page,
+                    page.page_size,
+                )
             )
         )
         store = FileStore(paths)
@@ -3600,6 +3926,334 @@ class CollaborationPageTests(unittest.TestCase):
             page.project_filter.findData("春季项目") >= 0,
             True,
         )
+        self.assertEqual(project_pages[-1].page_size, 25)
+        page.pagination.page_size_combo.setCurrentIndex(
+            page.pagination.page_size_combo.findData(50)
+        )
+        for _ in range(100):
+            self.app.processEvents()
+            if (
+                project_pages[-1].page_size == 50
+                and local_pages
+                and local_pages[-1].page_size == 50
+            ):
+                break
+            QTest.qWait(10)
+        self.assertEqual(project_pages[-1].page, 1)
+        self.assertEqual(project_pages[-1].page_size, 50)
+        self.assertEqual(local_pages[-1].page_size, 50)
+        page._sort_requested(8)
+        for _ in range(100):
+            self.app.processEvents()
+            if project_pages[-1].sort_field == "finished_at":
+                break
+            QTest.qWait(10)
+        self.assertEqual(project_pages[-1].sort_field, "finished_at")
+        self.assertEqual(project_pages[-1].page_size, 50)
+        page.deleteLater()
+
+    def test_unified_history_shows_finished_time_column(self) -> None:
+        paths = AppPaths(self.root / "history-finished-data")
+        paths.ensure()
+        database = Database(paths.database)
+        database.initialize()
+        store = FileStore(paths)
+        client = NanoBananaClient(lambda: "test-key")
+        page = UnifiedHistoryPage(
+            database,
+            LibraryService(database, store, paths),
+            TaskWorker(database, client, store),
+            self.repository,
+            self.resolver,
+            self.actor,
+            auto_load=False,
+        )
+        headers = [
+            page.table.horizontalHeaderItem(index).text()
+            for index in range(page.table.columnCount())
+        ]
+        self.assertEqual(page.table.columnCount(), 10)
+        self.assertEqual(
+            headers[7:],
+            ["创建时间", "完成时间", "结果数"],
+        )
+        finished = datetime(2026, 12, 2, 3, 30)
+        project = page._project_record(
+            {
+                "id": 90,
+                "task_id": 12,
+                "status": ATTEMPT_SUCCEEDED,
+                "created_at": finished - timedelta(minutes=5),
+                "finished_at": finished,
+                "project_code": "TT-001",
+                "task_code": "TT-001-01",
+                "product_code": "DG253q191022p",
+                "access_project_name": "TT",
+                "operator_name": "AI Amy",
+                "operator_id": 4,
+                "model": "gemini-3-pro-image",
+                "provider_name": "88API",
+                "prompt_text": "提示词",
+                "result_count": 1,
+            }
+        )
+        ordinary = page._ordinary_record(
+            {
+                "id": 7,
+                "status": "failed",
+                "mode": "dress_up",
+                "model": "gemini-3-pro-image",
+                "created_at": finished.isoformat(),
+                "finished_at": None,
+                "prompt": "普通创作",
+                "result_count": 0,
+            }
+        )
+        self.assertEqual(
+            project.finished_at,
+            utc_naive_to_local(finished),
+        )
+        page.table.blockSignals(True)
+        page._render_history_page([project, ordinary], 2)
+        page.table.blockSignals(False)
+        self.assertEqual(
+            page.table.item(0, 8).text(),
+            utc_naive_to_local(finished).strftime("%Y-%m-%d %H:%M"),
+        )
+        self.assertEqual(page.table.item(1, 8).text(), "—")
+        self.assertEqual(page.table.item(0, 9).text(), "1")
+        page.deleteLater()
+
+    def test_unified_history_filters_by_operator_and_hides_for_ai(
+        self,
+    ) -> None:
+        now = datetime.now()
+        common = {
+            "project_code": "春季项目-123-001",
+            "task_code": "春季项目-123-001-001",
+            "product_code": "DV263q25445p",
+            "project_name": "DV263q25445p",
+            "access_project_name": "春季项目",
+            "model": "gemini-3.1-flash-image",
+            "provider_name": "A6API",
+            "status": ATTEMPT_SUCCEEDED,
+            "prompt_text": "历史提示词",
+            "aspect_ratio": "3:4",
+            "resolution": "2K",
+            "n": 1,
+            "created_at": now,
+            "result_count": 1,
+        }
+        rows = [
+            {
+                **common,
+                "id": 40,
+                "task_id": 11,
+                "attempt_no": 1,
+                "operator_id": 4,
+                "operator_name": "AI制作Amy",
+            },
+            {
+                **common,
+                "id": 41,
+                "task_id": 12,
+                "attempt_no": 1,
+                "operator_id": 5,
+                "operator_name": "AI制作Bob",
+            },
+        ]
+        self.repository.project_attempt_history = rows
+
+        paths = AppPaths(self.root / "operator-filter-data")
+        paths.ensure()
+        database = Database(paths.database)
+        database.initialize()
+        store = FileStore(paths)
+        database.create_task(
+            ImageRequest(
+                model="gemini-3.1-flash-image",
+                prompt="普通创作不应出现在个人筛选里",
+                n=1,
+                aspect_ratio="3:4",
+                resolution="2K",
+                mode="text",
+            )
+        )
+        claimed = database.claim_next_queued()
+        database.transition_task(int(claimed["id"]), TASK_SUCCESS)
+        page = UnifiedHistoryPage(
+            database,
+            LibraryService(database, store, paths),
+            TaskWorker(
+                database,
+                NanoBananaClient(lambda: "test-key"),
+                store,
+            ),
+            self.repository,
+            self.resolver,
+            self.actor,
+        )
+        self.assertFalse(page.operator_filter.isHidden())
+        self.assertEqual(page.operator_filter.count(), 3)
+        self.assertEqual(page.table.rowCount(), 3)
+
+        calls: list[int] = []
+        original = self.repository.list_project_attempt_history
+        self.repository.list_project_attempt_history = (
+            lambda *args, **kwargs: (
+                calls.append(1) or original(*args, **kwargs)
+            )
+        )
+        amy_index = page.operator_filter.findData(4)
+        page.operator_filter.setCurrentIndex(amy_index)
+        self.assertEqual(page.table.rowCount(), 1)
+        self.assertEqual(page.table.item(0, 0).text(), "项目")
+        self.assertEqual(page.table.item(0, 4).text(), "AI制作Amy")
+
+        page.operator_filter.setCurrentIndex(0)
+        self.assertEqual(page.table.rowCount(), 3)
+        self.assertEqual(calls, [])
+        page.deleteLater()
+
+        ai_actor = AuthUser(9, "ai01", "AI小周", ROLE_AI)
+        ai_page = UnifiedHistoryPage(
+            database,
+            LibraryService(database, store, paths),
+            TaskWorker(
+                database,
+                NanoBananaClient(lambda: "test-key"),
+                store,
+            ),
+            self.repository,
+            self.resolver,
+            ai_actor,
+        )
+        self.assertTrue(ai_page.operator_filter.isHidden())
+        self.assertEqual(ai_page.operator_filter.count(), 1)
+        ai_page.deleteLater()
+
+    def test_unified_history_async_operator_filter(self) -> None:
+        now = datetime.now()
+        rows = [
+            {
+                "id": 40,
+                "task_id": 11,
+                "attempt_no": 1,
+                "project_code": "春季项目-123-001",
+                "task_code": "春季项目-123-001-001",
+                "product_code": "DV263q25445p",
+                "project_name": "DV263q25445p",
+                "access_project_name": "春季项目",
+                "operator_id": 4,
+                "operator_name": "AI制作Amy",
+                "model": "gemini-3.1-flash-image",
+                "provider_name": "A6API",
+                "status": ATTEMPT_SUCCEEDED,
+                "prompt_text": "历史提示词",
+                "aspect_ratio": "3:4",
+                "resolution": "2K",
+                "n": 1,
+                "created_at": now,
+                "result_count": 1,
+            },
+            {
+                "id": 41,
+                "task_id": 12,
+                "attempt_no": 1,
+                "project_code": "春季项目-123-002",
+                "task_code": "春季项目-123-002-001",
+                "product_code": "DV271a10233p",
+                "project_name": "DV271a10233p",
+                "access_project_name": "春季项目",
+                "operator_id": 5,
+                "operator_name": "AI制作Bob",
+                "model": "gemini-3.1-flash-image",
+                "provider_name": "A6API",
+                "status": ATTEMPT_SUCCEEDED,
+                "prompt_text": "历史提示词",
+                "aspect_ratio": "3:4",
+                "resolution": "2K",
+                "n": 1,
+                "created_at": now,
+                "result_count": 1,
+            },
+        ]
+        self.repository.project_attempt_operators = [
+            {"operator_id": 4, "operator_name": "AI制作Amy"},
+            {"operator_id": 5, "operator_name": "AI制作Bob"},
+        ]
+        captured: dict[str, int | None] = {}
+        local_calls: list[int] = []
+
+        def page_query(_actor, query, page):
+            captured["operator_id"] = query.operator_id
+            items = [
+                row
+                for row in rows
+                if query.operator_id is None
+                or row["operator_id"] == query.operator_id
+            ]
+            return PageResult(
+                items,
+                len(items),
+                page.page,
+                page.page_size,
+            )
+
+        self.repository.list_project_attempt_history_page = page_query
+        self.repository.list_access_project_names = (
+            lambda _actor: ["春季项目"]
+        )
+        paths = AppPaths(self.root / "async-operator-filter-data")
+        paths.ensure()
+        database = Database(paths.database)
+        database.initialize()
+
+        def local_page(_query, page):
+            local_calls.append(1)
+            return PageResult([], 0, page.page, page.page_size)
+
+        database.list_tasks_page = local_page
+        store = FileStore(paths)
+        page = UnifiedHistoryPage(
+            database,
+            LibraryService(database, store, paths),
+            TaskWorker(
+                database,
+                NanoBananaClient(lambda: "test-key"),
+                store,
+            ),
+            self.repository,
+            self.resolver,
+            self.actor,
+            auto_load=False,
+            async_mode=True,
+        )
+        page.refresh()
+        for _ in range(150):
+            self.app.processEvents()
+            if (
+                page.table.rowCount() == 2
+                and page.operator_filter.count() == 3
+            ):
+                break
+            QTest.qWait(10)
+        self.assertEqual(page.table.rowCount(), 2)
+        local_before = len(local_calls)
+
+        page.operator_filter.setCurrentIndex(
+            page.operator_filter.findData(4)
+        )
+        for _ in range(150):
+            self.app.processEvents()
+            if page.table.rowCount() == 1:
+                break
+            QTest.qWait(10)
+        self.assertEqual(captured["operator_id"], 4)
+        self.assertEqual(page.table.rowCount(), 1)
+        self.assertEqual(page.table.item(0, 4).text(), "AI制作Amy")
+        self.assertEqual(len(local_calls), local_before)
+        self.assertIn("共 1 条", page.pagination.summary.text())
         page.deleteLater()
 
     def test_history_confirms_pending_generation_result(self) -> None:

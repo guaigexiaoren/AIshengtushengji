@@ -6,6 +6,7 @@ from yixin.collaboration.repository import (
     MySQLCentralRepository,
     MySQLConfig,
     PermissionDeniedError,
+    StateConflictError,
 )
 from yixin.collaboration.types import (
     ROLE_ADMIN,
@@ -151,6 +152,91 @@ class RepositoryGuardTests(unittest.TestCase):
         self.assertIn("UPDATE users", sql_text)
         self.assertIn("INSERT INTO user_menu_permissions", sql_text)
         self.assertIn("INSERT INTO user_project_access", sql_text)
+
+    def test_project_metadata_and_cancel_guards(self) -> None:
+        repository = MySQLCentralRepository(
+            MySQLConfig("localhost", 3306, "test", "user", "password")
+        )
+        operator = AuthUser(3, "operator", "运营", ROLE_OPERATIONS)
+        admin = AuthUser(1, "admin", "管理员", ROLE_ADMIN)
+        project_row = {
+            "id": 1,
+            "owner_id": 3,
+            "status": "submitted",
+            "task_type": "normal",
+            "note": "",
+            "assignee_id": None,
+            "project_code": "春季项目-123-001",
+        }
+
+        executed = []
+        state = {"row": project_row}
+
+        class ProjectCursor(RecordingCursor):
+            def __init__(self, row):
+                super().__init__()
+                self.row = row
+                self.executed = executed
+
+            def fetchone(self):
+                return self.row
+
+        @contextmanager
+        def fake_connection():
+            connection = RecordingConnection()
+            connection.recording_cursor = ProjectCursor(state["row"])
+            yield connection
+
+        repository.connection = fake_connection
+        with self.assertRaises(PermissionDeniedError):
+            repository.update_project_metadata(
+                1,
+                AuthUser(4, "other", "其他运营", ROLE_OPERATIONS),
+                note="新备注",
+            )
+        self.assertFalse(
+            any(
+                "UPDATE projects" in sql
+                for sql, _params in executed
+            )
+        )
+
+        state["row"] = {**project_row, "assignee_id": 4}
+        with self.assertRaisesRegex(StateConflictError, "已被领取"):
+            repository.update_project_metadata(
+                1,
+                operator,
+                task_type="buyer_show",
+            )
+        self.assertFalse(
+            any(
+                "UPDATE projects" in sql
+                for sql, _params in executed
+            )
+        )
+
+        state["row"] = {**project_row, "status": "skipped"}
+        with self.assertRaisesRegex(StateConflictError, "已经结束"):
+            repository.cancel_project(1, operator)
+        self.assertFalse(
+            any(
+                "UPDATE projects" in sql
+                for sql, _params in executed
+            )
+        )
+
+        state["row"] = {**project_row, "assignee_id": 4, "status": "in_progress"}
+        with self.assertRaisesRegex(StateConflictError, "已被领取"):
+            repository.cancel_project(1, operator)
+
+        state["row"] = {**project_row, "status": "submitted"}
+        repository.update_project_metadata(1, admin, note="管理员备注")
+        self.assertTrue(
+            any(
+                "UPDATE projects" in sql
+                for sql, _params in executed
+            )
+        )
 
     def test_draft_rejects_more_than_thirteen_garments_per_model(
         self,

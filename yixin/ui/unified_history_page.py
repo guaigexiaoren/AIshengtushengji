@@ -100,11 +100,13 @@ class HistoryRecord:
     attempt_id: int | None
     status: str
     created_at: datetime
+    finished_at: datetime | None
     project_name: str
     product_code: str
     main_code: str
     secondary_code: str
     operator_name: str
+    operator_id: int | None
     model: str
     provider_name: str
     prompt: str
@@ -122,6 +124,20 @@ class HistoryRecord:
     @property
     def key(self) -> str:
         return f"{self.kind}:{self.record_id}"
+
+
+def _history_datetime(value) -> datetime | None:
+    """把数据库里的完成时间统一转成本地 datetime；空值返回 None。"""
+    if value is None or value == "":
+        return None
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value)
+        except (TypeError, ValueError):
+            return None
+    if not isinstance(value, datetime):
+        return None
+    return utc_naive_to_local(value)
 
 
 class UnifiedHistoryPage(QWidget):
@@ -152,6 +168,8 @@ class UnifiedHistoryPage(QWidget):
         self.resolver = resolver
         self.actor = actor
         self.async_mode = async_mode
+        self._can_filter_operator = actor.role == ROLE_ADMIN
+        self._operator_options_loaded = False
         self.app_settings = AppSettings(database)
         self.query_runner = (
             get_query_runner() if self.async_mode else None
@@ -208,6 +226,10 @@ class UnifiedHistoryPage(QWidget):
         self.type_filter.addItem("全部类型", None)
         self.type_filter.addItem("项目", "project")
         self.type_filter.addItem("普通", "ordinary")
+        self.operator_filter = QComboBox()
+        self.operator_filter.addItem("全部制作人员", None)
+        self.operator_filter.setMinimumWidth(120)
+        self.operator_filter.setVisible(self._can_filter_operator)
         self.start_date = OptionalDateEdit("开始日期")
         self.end_date = OptionalDateEdit("结束日期")
         reset = QPushButton("重置筛选")
@@ -217,13 +239,14 @@ class UnifiedHistoryPage(QWidget):
         filters.addWidget(self.product_search, 1)
         filters.addWidget(self.status_filter)
         filters.addWidget(self.type_filter)
+        filters.addWidget(self.operator_filter)
         filters.addWidget(self.start_date)
         filters.addWidget(self.end_date)
         filters.addWidget(reset)
         filters.addWidget(refresh)
         left_layout.addWidget(filter_bar)
 
-        self.table = QTableWidget(0, 9)
+        self.table = QTableWidget(0, 10)
         self.table.setHorizontalHeaderLabels(
             [
                 "任务类型",
@@ -234,6 +257,7 @@ class UnifiedHistoryPage(QWidget):
                 "模型",
                 "状态",
                 "创建时间",
+                "完成时间",
                 "结果数",
             ]
         )
@@ -250,12 +274,15 @@ class UnifiedHistoryPage(QWidget):
             QHeaderView.ResizeMode.Interactive
         )
         for column, width in enumerate(
-            (78, 160, 160, 95, 80, 95, 70, 115, 50)
+            (78, 160, 160, 95, 80, 95, 70, 115, 115, 50)
         ):
             self.table.setColumnWidth(column, width)
         left_layout.addWidget(self.table, 1)
         self.pagination = PaginationBar()
         self.pagination.page_requested.connect(self._page_requested)
+        self.pagination.page_size_changed.connect(
+            self._page_size_changed
+        )
         left_layout.addWidget(self.pagination)
         splitter.addWidget(left)
 
@@ -309,6 +336,9 @@ class UnifiedHistoryPage(QWidget):
         self.product_search.textChanged.connect(self._filter_changed)
         self.status_filter.currentIndexChanged.connect(self._filter_changed)
         self.type_filter.currentIndexChanged.connect(self._filter_changed)
+        self.operator_filter.currentIndexChanged.connect(
+            self._filter_changed
+        )
         self.start_date.dateChanged.connect(self._filter_changed)
         self.end_date.dateChanged.connect(self._filter_changed)
         self.table.itemSelectionChanged.connect(self._selection_changed)
@@ -337,7 +367,7 @@ class UnifiedHistoryPage(QWidget):
             self.resolver = SharedPathResolver(shared_root)
             self.dual_preview.set_resolver(self.resolver)
         if self.async_mode:
-            self._request_history_page()
+            self._request_history_page(reload_operators=True)
             return
         project_rows = []
         try:
@@ -346,6 +376,23 @@ class UnifiedHistoryPage(QWidget):
             )
         except Exception as exc:
             QMessageBox.warning(self, "读取项目历史失败", str(exc))
+        if self._can_filter_operator:
+            try:
+                operator_rows = (
+                    self.repository.list_project_attempt_operators(
+                        self.actor
+                    )
+                )
+            except Exception:
+                operator_rows = [
+                    {
+                        "operator_id": row.get("operator_id"),
+                        "operator_name": row.get("operator_name"),
+                    }
+                    for row in project_rows
+                    if row.get("operator_id") is not None
+                ]
+            self._set_operator_options(operator_rows)
         ordinary_tasks = self.database.list_tasks(limit=5000)
         records = [
             self._project_record(row) for row in project_rows
@@ -369,6 +416,7 @@ class UnifiedHistoryPage(QWidget):
             task_type=self.type_filter.currentData(),
             start_date=self.start_date.python_date(),
             end_date=self.end_date.python_date(),
+            operator_id=self.operator_filter.currentData(),
         )
 
     @staticmethod
@@ -383,13 +431,17 @@ class UnifiedHistoryPage(QWidget):
         mapped = mapping.get(status or "")
         return (mapped,) if mapped else ()
 
-    def _request_history_page(self) -> None:
+    def _request_history_page(
+        self,
+        *,
+        reload_operators: bool = False,
+    ) -> None:
         self._active_detail_request = -1
         self._set_actions(False)
         query = self._history_query()
         sort_page = PageRequest(
             page=self._page_request.page,
-            page_size=100,
+            page_size=self.pagination.page_size,
             sort_field=self._sort_field,
             sort_direction=self._sort_direction,
         )
@@ -401,6 +453,7 @@ class UnifiedHistoryPage(QWidget):
             "mode",
             "model",
             "created_at",
+            "finished_at",
             "updated_at",
             "kind",
             "result_count",
@@ -420,6 +473,18 @@ class UnifiedHistoryPage(QWidget):
             project_result = None
             ordinary_result = None
             project_names = list(self._project_names)
+            operator_options = None
+            if self._can_filter_operator and (
+                reload_operators or not self._operator_options_loaded
+            ):
+                try:
+                    operator_options = (
+                        self.repository.list_project_attempt_operators(
+                            self.actor
+                        )
+                    )
+                except Exception:
+                    operator_options = None
             if query.task_type != "ordinary":
                 project_result = (
                     self.repository.list_project_attempt_history_page(
@@ -437,6 +502,7 @@ class UnifiedHistoryPage(QWidget):
             if (
                 query.task_type != "project"
                 and query.status != "manual_ps"
+                and query.operator_id is None
             ):
                 ordinary_result = self.database.list_tasks_page(
                     TaskQuery(
@@ -447,7 +513,13 @@ class UnifiedHistoryPage(QWidget):
                     ),
                     fetch_page,
                 )
-            return query, project_result, ordinary_result, project_names
+            return (
+                query,
+                project_result,
+                ordinary_result,
+                project_names,
+                operator_options,
+            )
 
         self._active_request = self.query_runner.submit(load)
 
@@ -468,7 +540,16 @@ class UnifiedHistoryPage(QWidget):
             return
         if request_id != self._active_request:
             return
-        query, project_result, ordinary_result, project_names = result
+        (
+            query,
+            project_result,
+            ordinary_result,
+            project_names,
+            operator_options,
+        ) = result
+        if operator_options is not None:
+            self._operator_options_loaded = True
+            self._set_operator_options(operator_options)
         if project_names:
             self._project_names = list(project_names)
         records = []
@@ -493,7 +574,7 @@ class UnifiedHistoryPage(QWidget):
         if self._page_request.page > total_pages:
             self._page_request = PageRequest(
                 page=total_pages,
-                page_size=100,
+                page_size=self.pagination.page_size,
                 sort_field=self._sort_field,
                 sort_direction=self._sort_direction,
             )
@@ -511,6 +592,7 @@ class UnifiedHistoryPage(QWidget):
                 "model": record.model,
                 "status": record.status_label,
                 "created_at": record.created_at,
+                "finished_at": record.finished_at or datetime.min,
                 "result_count": record.result_count,
             }
             primary = values.get(self._sort_field, record.created_at)
@@ -567,6 +649,11 @@ class UnifiedHistoryPage(QWidget):
                 MODEL_LABELS.get(record.model, record.model),
                 record.status_label,
                 record.created_at.strftime("%Y-%m-%d %H:%M"),
+                (
+                    record.finished_at.strftime("%Y-%m-%d %H:%M")
+                    if record.finished_at is not None
+                    else "—"
+                ),
                 str(record.result_count),
             )
             for column, value in enumerate(values):
@@ -600,6 +687,32 @@ class UnifiedHistoryPage(QWidget):
             self.dual_preview.clear()
             self._set_actions(False)
 
+    def _set_operator_options(self, rows) -> None:
+        if not self._can_filter_operator:
+            return
+        selected = self.operator_filter.currentData()
+        options: dict[int, str] = {}
+        for row in rows or ():
+            operator_id = row.get("operator_id")
+            if operator_id is None:
+                continue
+            operator_id = int(operator_id)
+            options.setdefault(
+                operator_id,
+                str(row.get("operator_name") or ""),
+            )
+        self.operator_filter.blockSignals(True)
+        self.operator_filter.clear()
+        self.operator_filter.addItem("全部制作人员", None)
+        for operator_id, name in options.items():
+            self.operator_filter.addItem(
+                name or f"人员 #{operator_id}",
+                operator_id,
+            )
+        index = self.operator_filter.findData(selected)
+        self.operator_filter.setCurrentIndex(max(0, index))
+        self.operator_filter.blockSignals(False)
+
     def _set_project_filter_names(self, names: list[str]) -> None:
         if not names:
             return
@@ -617,9 +730,13 @@ class UnifiedHistoryPage(QWidget):
         self.project_filter.setEnabled(
             self.type_filter.currentData() != "ordinary"
         )
+        if self._can_filter_operator:
+            self.operator_filter.setEnabled(
+                self.type_filter.currentData() != "ordinary"
+            )
         self._page_request = PageRequest(
             page=1,
-            page_size=100,
+            page_size=self.pagination.page_size,
             sort_field=self._sort_field,
             sort_direction=self._sort_direction,
         )
@@ -634,12 +751,24 @@ class UnifiedHistoryPage(QWidget):
     def _page_requested(self, page: int) -> None:
         self._page_request = PageRequest(
             page=page,
-            page_size=100,
+            page_size=self.pagination.page_size,
             sort_field=self._sort_field,
             sort_direction=self._sort_direction,
         )
         if self.async_mode:
             self._request_history_page()
+
+    def _page_size_changed(self, size: int) -> None:
+        self._page_request = PageRequest(
+            page=1,
+            page_size=size,
+            sort_field=self._sort_field,
+            sort_direction=self._sort_direction,
+        )
+        if self.async_mode:
+            self._request_history_page()
+        else:
+            self._apply_filters()
 
     def _sort_requested(self, column: int) -> None:
         fields = {
@@ -651,7 +780,8 @@ class UnifiedHistoryPage(QWidget):
             5: "model",
             6: "status",
             7: "created_at",
-            8: "result_count",
+            8: "finished_at",
+            9: "result_count",
         }
         field = fields.get(column)
         if field is None:
@@ -671,7 +801,7 @@ class UnifiedHistoryPage(QWidget):
         )
         self._page_request = PageRequest(
             page=1,
-            page_size=100,
+            page_size=self.pagination.page_size,
             sort_field=self._sort_field,
             sort_direction=self._sort_direction,
         )
@@ -691,6 +821,7 @@ class UnifiedHistoryPage(QWidget):
             attempt_id=int(row["id"]),
             status=status,
             created_at=created,
+            finished_at=_history_datetime(row.get("finished_at")),
             project_name=str(
                 row.get("access_project_name")
                 or row.get("project_name")
@@ -701,6 +832,11 @@ class UnifiedHistoryPage(QWidget):
             main_code=str(row.get("project_code") or ""),
             secondary_code=str(row.get("task_code") or ""),
             operator_name=str(row.get("operator_name") or ""),
+            operator_id=(
+                int(row["operator_id"])
+                if row.get("operator_id") is not None
+                else None
+            ),
             model=str(row.get("model") or ""),
             provider_name=str(row.get("provider_name") or ""),
             prompt=str(row.get("prompt_text") or ""),
@@ -720,6 +856,7 @@ class UnifiedHistoryPage(QWidget):
             attempt_id=None,
             status=str(task["status"]),
             created_at=created,
+            finished_at=_history_datetime(task.get("finished_at")),
             project_name="普通创作",
             product_code=title,
             main_code=f"任务 #{task['id']}",
@@ -728,6 +865,7 @@ class UnifiedHistoryPage(QWidget):
                 task["mode"],
             ),
             operator_name="本机",
+            operator_id=None,
             model=str(task.get("model") or ""),
             provider_name="自动/历史",
             prompt=prompt,
@@ -757,6 +895,7 @@ class UnifiedHistoryPage(QWidget):
             self.product_search,
             self.status_filter,
             self.type_filter,
+            self.operator_filter,
             self.start_date,
             self.end_date,
         )
@@ -766,6 +905,7 @@ class UnifiedHistoryPage(QWidget):
         self.product_search.clear()
         self.status_filter.setCurrentIndex(0)
         self.type_filter.setCurrentIndex(0)
+        self.operator_filter.setCurrentIndex(0)
         self.start_date.clear()
         self.end_date.clear()
         for widget in widgets:
@@ -777,11 +917,17 @@ class UnifiedHistoryPage(QWidget):
         product = self.product_search.text().strip().casefold()
         status = self.status_filter.currentData()
         kind = self.type_filter.currentData()
+        operator_id = self.operator_filter.currentData()
         start = self.start_date.python_date()
         end = self.end_date.python_date()
         rows = []
         for record in self.records:
             if kind and record.kind != kind:
+                continue
+            if operator_id is not None and (
+                record.kind != "project"
+                or record.operator_id != operator_id
+            ):
                 continue
             if (
                 project_name
@@ -818,6 +964,11 @@ class UnifiedHistoryPage(QWidget):
                 MODEL_LABELS.get(record.model, record.model),
                 record.status_label,
                 record.created_at.strftime("%Y-%m-%d %H:%M"),
+                (
+                    record.finished_at.strftime("%Y-%m-%d %H:%M")
+                    if record.finished_at is not None
+                    else "—"
+                ),
                 str(record.result_count),
             )
             for column, value in enumerate(values):
@@ -874,6 +1025,7 @@ class UnifiedHistoryPage(QWidget):
                 self.product_search,
                 self.status_filter,
                 self.type_filter,
+                self.operator_filter,
                 self.start_date,
                 self.end_date,
             )
@@ -885,13 +1037,22 @@ class UnifiedHistoryPage(QWidget):
             self.type_filter.setCurrentIndex(
                 self.type_filter.findData("ordinary")
             )
+            self.operator_filter.setCurrentIndex(0)
             self.start_date.clear()
             self.end_date.clear()
             for widget in widgets:
                 widget.blockSignals(False)
-            self._page_request = PageRequest(page=1, page_size=100)
+            self._page_request = PageRequest(
+                page=1,
+                page_size=self.pagination.page_size,
+            )
             self._request_history_page()
             return
+        if self.operator_filter.currentData() is not None:
+            self.operator_filter.blockSignals(True)
+            self.operator_filter.setCurrentIndex(0)
+            self.operator_filter.blockSignals(False)
+            self._apply_filters()
         row = self._find_task_row(task_id)
         if row < 0:
             self.refresh()

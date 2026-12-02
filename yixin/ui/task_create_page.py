@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from pathlib import Path
 
@@ -50,12 +50,17 @@ from ..collaboration.repository import MySQLCentralRepository
 from ..collaboration.shared_paths import SharedPathResolver
 from ..collaboration.types import (
     PAIRING_ALL,
+    PROJECT_CANCELLED,
+    PROJECT_COMPLETED,
+    PROJECT_SKIPPED,
     ROLE_ADMIN,
     ROLE_AI,
     ROLE_OPERATIONS,
+    TASK_AVAILABLE,
     AuthUser,
     PairingInput,
     ProjectDraft,
+    ProjectRecord,
     PROJECT_SCOPE_LABELS,
     PROJECT_TASK_TYPE_LABELS,
     PROJECT_TASK_TYPES,
@@ -217,6 +222,8 @@ class CheckableHeaderView(QHeaderView):
 
 
 class TaskCreatePage(QWidget):
+    projects_changed = Signal()
+
     def __init__(
         self,
         repository: MySQLCentralRepository,
@@ -238,6 +245,8 @@ class TaskCreatePage(QWidget):
         self._active_scan_request = -1
         self.states: dict[Path, ProductDraftState] = {}
         self.current_state: ProductDraftState | None = None
+        self._edit_project: ProjectRecord | None = None
+        self._pending_project_choice: tuple[str, str] | None = None
         self._loading_state_fields = False
         self.account_directory: AccountDirectory | None = None
         self.accessible_projects: tuple[tuple[str, str], ...] = ()
@@ -511,6 +520,9 @@ class TaskCreatePage(QWidget):
 
     def _load_project_choices(self) -> None:
         selected = self.project_combo.currentData()
+        if self._pending_project_choice is not None:
+            selected = self._pending_project_choice
+            self._pending_project_choice = None
         try:
             self.accessible_projects = self.repository.list_accessible_projects(
                 self.actor
@@ -551,7 +563,63 @@ class TaskCreatePage(QWidget):
                 return index
         return -1
 
+    def prepare_project_edit(self, project: ProjectRecord) -> None:
+        """载入指定主任务的货号目录，供运营调整素材后覆盖。"""
+        try:
+            fresh = self.repository.get_project(project.id) or project
+        except Exception:
+            fresh = project
+        if fresh.status in (
+            PROJECT_COMPLETED,
+            PROJECT_CANCELLED,
+            PROJECT_SKIPPED,
+        ):
+            raise ValueError("主任务已结束，不能调整素材")
+        if fresh.assignee_id is not None:
+            raise ValueError("主任务已被领取，不能调整素材")
+        tasks = self.repository.list_project_tasks(fresh.id)
+        if any(task.status != TASK_AVAILABLE for task in tasks):
+            raise ValueError("主任务已开始处理，不能调整素材")
+        shared_root = self.repository.get_shared_setting("share_root")
+        if shared_root:
+            self.resolver = SharedPathResolver(shared_root)
+        try:
+            product_root = self.resolver.project_root(
+                fresh.project_relative_root
+            )
+        except Exception as exc:
+            raise ValueError(f"共享盘项目目录不可用：{exc}") from exc
+        date_dir = product_root.parent
+        if not date_dir.is_dir():
+            raise ValueError(
+                "共享盘项目日期目录不存在，请检查共享盘设置"
+            )
+        parts = Path(fresh.project_relative_root).parts
+        name = fresh.project_name or (parts[1] if len(parts) > 1 else "")
+        scope = (
+            fresh.project_scope
+            if fresh.project_scope in ("internal", "external")
+            else "internal"
+        )
+        self._edit_project = fresh
+        self._pending_project_choice = (scope, name)
+        self.account_path.setText(str(date_dir))
+        self.refresh()
+        current = self.project_combo.currentData()
+        if not (
+            current
+            and current[0] == scope
+            and str(current[1]).casefold() == str(name).casefold()
+        ):
+            self._edit_project = None
+            self._pending_project_choice = None
+            raise ValueError(
+                "当前账号没有该共享盘项目的权限，无法调整素材"
+            )
+
     def _project_changed(self) -> None:
+        self._edit_project = None
+        self._pending_project_choice = None
         project = self.project_combo.currentData()
         if not project:
             return
@@ -566,6 +634,8 @@ class TaskCreatePage(QWidget):
         self.refresh()
 
     def _choose_directory(self) -> None:
+        self._edit_project = None
+        self._pending_project_choice = None
         selected = QFileDialog.getExistingDirectory(
             self,
             "选择账号日期目录",
@@ -656,6 +726,7 @@ class TaskCreatePage(QWidget):
                 garment_dir=product.garment_dir,
                 model_dir=product.model_dir,
             )
+        self._apply_project_edit_prefill()
         self._refresh_product_table()
         self._finish_scan_selection()
 
@@ -681,6 +752,7 @@ class TaskCreatePage(QWidget):
                 garment_dir=product.garment_dir,
                 model_dir=product.model_dir,
             )
+        self._apply_project_edit_prefill()
         self._refresh_product_table()
         self._finish_scan_selection()
 
@@ -694,13 +766,80 @@ class TaskCreatePage(QWidget):
         self.create_button.setEnabled(False)
         QMessageBox.warning(self, "扫描失败", message)
 
+    def _apply_project_edit_prefill(self) -> None:
+        edit = self._edit_project
+        if edit is None:
+            return
+        try:
+            target = self.resolver.project_root(
+                edit.project_relative_root
+            ).resolve()
+        except Exception:
+            return
+        for state in self.states.values():
+            if state.path.resolve() != target:
+                continue
+            state.task_type = (
+                edit.task_type
+                if edit.task_type in PROJECT_TASK_TYPES
+                else "normal"
+            )
+            state.note = edit.note or ""
+            state.is_urgent = bool(edit.is_urgent)
+            others = [
+                item
+                for item in state.existing_tasks
+                if getattr(item, "id", None) != edit.id
+            ]
+            state.existing_tasks = [edit, *others]
+            if self.account_directory is not None and edit.source_date:
+                self.account_directory = replace(
+                    self.account_directory,
+                    source_date=edit.source_date,
+                )
+            break
+
+    def _is_edit_target(self, state: ProductDraftState) -> bool:
+        edit = self._edit_project
+        if edit is None:
+            return False
+        try:
+            target = self.resolver.project_root(
+                edit.project_relative_root
+            ).resolve()
+        except Exception:
+            return False
+        return state.path.resolve() == target
+
+    def _edit_target_row(self) -> int:
+        edit = self._edit_project
+        if edit is None:
+            return -1
+        try:
+            target = self.resolver.project_root(
+                edit.project_relative_root
+            ).resolve()
+        except Exception:
+            return -1
+        for row in range(self.product_table.rowCount()):
+            item = self.product_table.item(row, 1)
+            if item is None:
+                continue
+            raw = item.data(Qt.ItemDataRole.UserRole)
+            if raw and Path(raw).resolve() == target:
+                return row
+        return -1
+
     def _finish_scan_selection(self) -> None:
         self.create_button.setEnabled(
             self.actor.role in (ROLE_OPERATIONS, ROLE_AI, ROLE_ADMIN)
             and bool(self.states)
         )
         if self.product_table.rowCount():
-            self.product_table.selectRow(0)
+            target_row = self._edit_target_row()
+            self.product_table.selectRow(
+                target_row if target_row >= 0 else 0
+            )
             self._product_selected()
         else:
             self.current_state = None
@@ -726,13 +865,19 @@ class TaskCreatePage(QWidget):
             row = self.product_table.rowCount()
             self.product_table.insertRow(row)
             check = QTableWidgetItem()
-            can_select = not state.errors and (
-                not state.existing_tasks
-                or all(
-                    int(getattr(project, "task_count", 1) or 0) == 0
-                    for project in state.existing_tasks
+            is_edit_target = self._is_edit_target(state)
+            if self._edit_project is not None:
+                can_select = not state.errors and is_edit_target
+            else:
+                can_select = not state.errors and (
+                    not state.existing_tasks
+                    or all(
+                        int(
+                            getattr(existing, "task_count", 1) or 0
+                        ) == 0
+                        for existing in state.existing_tasks
+                    )
                 )
-            )
             check.setFlags(
                 Qt.ItemFlag.ItemIsEnabled
                 | (
@@ -749,10 +894,16 @@ class TaskCreatePage(QWidget):
             code_invalid = check_product_code and state.code_info is None
             if code_invalid:
                 unrecognized += 1
-            if code_invalid:
+            if self._edit_project is not None and not is_edit_target:
+                status_text = "不参与调整"
+            elif code_invalid:
                 status_text = "货号不符"
             elif can_select:
-                status_text = "可创建"
+                status_text = (
+                    "可调整覆盖"
+                    if self._edit_project is not None
+                    else "可创建"
+                )
             else:
                 status_text = "需处理"
             status_item = QTableWidgetItem(status_text)
@@ -781,8 +932,17 @@ class TaskCreatePage(QWidget):
                 Qt.ItemDataRole.UserRole,
                 str(state.path),
             )
-        summary = f"共 {len(self.states)} 个货号，可直接创建 {selectable} 个"
-        if unrecognized:
+        if self._edit_project is not None:
+            summary = (
+                f"正在调整 {self._edit_project.product_code} 的素材，"
+                "只勾选该货号；调整后点“创建所选任务”选择覆盖"
+            )
+        else:
+            summary = (
+                f"共 {len(self.states)} 个货号，"
+                f"可直接创建 {selectable} 个"
+            )
+        if unrecognized and self._edit_project is None:
             summary += (
                 f"；{unrecognized} 个货号格式不符，未识别（仅提示）"
             )
@@ -1148,10 +1308,18 @@ class TaskCreatePage(QWidget):
                     and self.states[key].existing_tasks[0].is_urgent
                 )
             )
-            remaining = self.repository.remaining_urgent_quota(
-                self.actor,
-                date.today(),
-            )
+            if self._edit_project is not None:
+                remaining = (
+                    self.repository.remaining_urgent_quota_for_owner(
+                        self._edit_project.owner_id,
+                        date.today(),
+                    )
+                )
+            else:
+                remaining = self.repository.remaining_urgent_quota(
+                    self.actor,
+                    date.today(),
+                )
             if remaining < new_urgent_count:
                 QMessageBox.warning(
                     self,
@@ -1223,7 +1391,22 @@ class TaskCreatePage(QWidget):
                     task_type=state.task_type,
                 )
                 existing = state.existing_tasks[0] if state.existing_tasks else None
-                action = self._duplicate_action(existing) if existing else "new"
+                if self._edit_project is not None:
+                    if (
+                        existing is None
+                        or existing.id != self._edit_project.id
+                    ):
+                        raise ValueError(
+                            "没有找到要调整的现有主任务，请刷新后重试"
+                        )
+                action = (
+                    self._duplicate_action(
+                        existing,
+                        allow_new=self._edit_project is None,
+                    )
+                    if existing
+                    else "new"
+                )
                 if action == "cancel":
                     continue
                 if action == "overwrite" and existing is not None:
@@ -1251,13 +1434,18 @@ class TaskCreatePage(QWidget):
                 created += 1
         except Exception as exc:
             QMessageBox.warning(self, "创建失败", str(exc))
+            self._edit_project = None
             self._scan_directory()
             return
+        if created == 0:
+            return
+        self._edit_project = None
         QMessageBox.information(
             self,
-            "创建完成",
+            "处理完成",
             f"已处理 {created} 个总任务。",
         )
+        self.projects_changed.emit()
         self._scan_directory()
 
     def _row_for_key(self, key: Path) -> int:
@@ -1267,7 +1455,12 @@ class TaskCreatePage(QWidget):
                 return row
         return 0
 
-    def _duplicate_action(self, existing) -> str:
+    def _duplicate_action(
+        self,
+        existing,
+        *,
+        allow_new: bool = True,
+    ) -> str:
         tasks = self.repository.list_project_tasks(existing.id)
         can_overwrite = (
             existing.status == "submitted"
@@ -1277,17 +1470,28 @@ class TaskCreatePage(QWidget):
             )
         )
         box = QMessageBox(self)
-        box.setWindowTitle("发现重复货号")
+        box.setWindowTitle(
+            "调整素材" if not allow_new else "发现重复货号"
+        )
         text = (
             f"货号 {existing.product_code} 已有任务 {existing.project_code}。"
         )
-        if can_overwrite:
+        if not allow_new:
+            text += (
+                "\n调整素材会覆盖这个未领取任务；"
+                "现有任务开始处理后不能再覆盖。"
+            )
+        elif can_overwrite:
             text += "\n可以覆盖现有未领取任务，或创建一个新任务。"
         else:
             text += "\n现有任务已经开始处理，不能覆盖，只能创建新任务。"
         box.setText(text)
         overwrite = box.addButton("覆盖", QMessageBox.ButtonRole.AcceptRole)
-        create_new = box.addButton("新建", QMessageBox.ButtonRole.ActionRole)
+        create_new = (
+            box.addButton("新建", QMessageBox.ButtonRole.ActionRole)
+            if allow_new
+            else None
+        )
         cancel = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
         if not can_overwrite:
             overwrite.setEnabled(False)
@@ -1295,7 +1499,7 @@ class TaskCreatePage(QWidget):
         clicked = box.clickedButton()
         if clicked is overwrite:
             return "overwrite"
-        if clicked is create_new:
+        if create_new is not None and clicked is create_new:
             return "new"
         if clicked is cancel:
             return "cancel"

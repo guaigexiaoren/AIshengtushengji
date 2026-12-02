@@ -24,8 +24,9 @@ from PySide6.QtWidgets import (
 )
 
 from ..collaboration.reports import (
-    REPORT_DATE_COMPLETED,
     REPORT_DATE_CREATED,
+    REPORT_DATE_PROJECT_COMPLETED,
+    REPORT_DATE_TASK_COMPLETED,
     GroupMetrics,
     ReportData,
     ReportFilter,
@@ -173,8 +174,15 @@ class ReportsPage(QWidget):
         self.start_date.setCalendarPopup(True)
         self.end_date.setCalendarPopup(True)
         self.date_basis = QComboBox()
-        self.date_basis.addItem("按完成时间", REPORT_DATE_COMPLETED)
-        self.date_basis.addItem("按任务创建时间", REPORT_DATE_CREATED)
+        self.date_basis.addItem(
+            "按主任务完成时间",
+            REPORT_DATE_PROJECT_COMPLETED,
+        )
+        self.date_basis.addItem(
+            "按子任务完成时间",
+            REPORT_DATE_TASK_COMPLETED,
+        )
+        self.date_basis.addItem("按创建时间", REPORT_DATE_CREATED)
         self.project_filter = QComboBox()
         self.project_filter.setMinimumWidth(180)
         self.user_filter = QComboBox()
@@ -223,8 +231,8 @@ class ReportsPage(QWidget):
             (
                 ("final_images", "成品图总数"),
                 ("generated_images", "AI生成图总数"),
-                ("completed_tasks", "完成任务数"),
-                ("average_project_images", "平均每项目成品图"),
+                ("completed_tasks", "完成子任务数"),
+                ("average_project_images", "平均每主任务成品图"),
                 ("active_users", "参与作图AI人数"),
                 ("generation_success", "生成成功率"),
                 ("failed_attempts", "失败轮次"),
@@ -249,9 +257,9 @@ class ReportsPage(QWidget):
         self.project_table = self._table(
             [
                 "项目",
-                "主任务",
-                "子任务",
-                "完成",
+                "主任务数",
+                "子任务数",
+                "完成子任务",
                 "成品图",
                 "生成图",
                 "失败轮次",
@@ -267,9 +275,29 @@ class ReportsPage(QWidget):
         project_card.layout.addWidget(self.project_table)
         content_layout.addWidget(project_card)
 
+        daily_card = SectionCard("每日项目明细（按提交日期）")
+        self.daily_table = self._table(
+            [
+                "提交日期",
+                "项目",
+                "提交",
+                "已完成",
+                "无需制作",
+                "已取消",
+                "未完成/进行中",
+                "完成率",
+            ]
+        )
+        for column, width in enumerate(
+            (110, 180, 70, 70, 80, 70, 110, 80)
+        ):
+            self.daily_table.setColumnWidth(column, width)
+        daily_card.layout.addWidget(self.daily_table)
+        content_layout.addWidget(daily_card)
+
         user_card = SectionCard("AI人员排行")
         self.user_table = self._table(
-            ["AI人员", "项目", "完成", "成品图", "生成图", "失败轮次", "成功率", "成本", "平均制作"]
+            ["AI人员", "主任务数", "完成子任务", "成品图", "生成图", "失败轮次", "成功率", "成本", "平均制作"]
         )
         for column, width in enumerate(
             (130, 70, 70, 80, 80, 80, 80, 90, 100)
@@ -280,10 +308,20 @@ class ReportsPage(QWidget):
 
         model_card = SectionCard("模型 / 供应商排行")
         self.model_table = self._table(
-            ["平台 / 模型", "项目", "任务", "成功轮次", "失败轮次", "生成图", "成功率", "成本"]
+            [
+                "平台 / 模型",
+                "涉及主任务",
+                "涉及子任务",
+                "成功轮次",
+                "失败轮次",
+                "生成图",
+                "归属成品图",
+                "成功率",
+                "成本",
+            ]
         )
         for column, width in enumerate(
-            (240, 70, 70, 80, 80, 80, 80, 90)
+            (240, 85, 85, 80, 80, 80, 85, 80, 90)
         ):
             self.model_table.setColumnWidth(column, width)
         model_card.layout.addWidget(self.model_table)
@@ -292,22 +330,22 @@ class ReportsPage(QWidget):
         detail_card = SectionCard("逐子任务明细")
         self.detail_table = self._table(
             [
-                "任务",
+                "主任务编码",
                 "项目",
                 "货号",
-                "子任务",
+                "子任务编码",
                 "运营",
                 "AI人员",
                 "模型",
                 "供应商",
-                "状态",
+                "子任务状态",
                 "成品图",
                 "生成图",
                 "生成轮次",
                 "失败轮次",
                 "成本",
-                "创建时间",
-                "完成时间",
+                "主任务创建时间",
+                "子任务完成时间",
             ]
         )
         for column, width in enumerate(
@@ -372,7 +410,7 @@ class ReportsPage(QWidget):
             projects = self.repository.list_report_project_options(
                 self.actor
             )
-            users = self.repository.list_users()
+            users = self.repository.list_report_assignees(self.actor)
         except Exception as exc:
             QMessageBox.warning(self, "读取筛选条件失败", str(exc))
             return
@@ -458,9 +496,16 @@ class ReportsPage(QWidget):
         self.refresh_button.setEnabled(True)
         self.export_button.setEnabled(True)
         self.report_data = result
-        self.status_label.setText(
-            f"已统计 {result.summary.project_count} 个主任务"
+        text = (
+            f"已统计 {result.summary.project_count} 个主任务、"
+            f"{result.summary.task_count} 个子任务"
         )
+        if result.excluded_task_count:
+            text += (
+                f"；已排除取消/无需制作 "
+                f"{result.excluded_task_count} 个子任务"
+            )
+        self.status_label.setText(text)
         self._render_report(result)
 
     def _query_failed(self, request_id: int, message: str) -> None:
@@ -473,6 +518,7 @@ class ReportsPage(QWidget):
 
     def _render_report(self, report: ReportData) -> None:
         summary = report.summary
+        rates_available = report.date_basis == REPORT_DATE_CREATED
         values = {
             "final_images": f"{summary.final_image_count} 张",
             "generated_images": f"{summary.generated_image_count} 张",
@@ -497,12 +543,22 @@ class ReportsPage(QWidget):
             ),
             "project_completion": (
                 f"{summary.project_completion_rate:.1%}"
+                if rates_available
+                else "—"
             ),
         }
+        if not rates_available:
+            values["completed_tasks"] = (
+                f"{summary.approved_task_count} 个"
+            )
         for key, value in values.items():
             self.metric_cards[key].value_label.setText(value)
         self.trend_chart.set_groups(report.by_date)
         self._fill_project_table(self.project_table, report.by_project)
+        self._fill_daily_table(
+            self.daily_table,
+            report.daily_projects,
+        )
         self._fill_user_table(self.user_table, report.by_user)
         self._fill_model_table(self.model_table, report.by_model)
         self.detail_table.setRowCount(0)
@@ -514,12 +570,19 @@ class ReportsPage(QWidget):
                 f"{'内部' if item.project_scope == 'internal' else '外部'}"
                 f" · {item.project_name}",
                 item.product_code,
-                item.task_code,
+                item.task_code or "—",
                 item.owner_name,
                 item.assignee_name or "未分配",
-                item.model,
-                item.provider_name or "未记录",
-                TASK_STATUS_LABELS.get(item.task_status, item.task_status),
+                item.model or "—",
+                item.provider_name or "—",
+                (
+                    TASK_STATUS_LABELS.get(
+                        item.task_status,
+                        item.task_status,
+                    )
+                    if item.task_id is not None
+                    else "已领取未配对"
+                ),
                 str(item.final_quantity),
                 str(item.generated_image_count),
                 str(item.attempt_count),
@@ -572,6 +635,71 @@ class ReportsPage(QWidget):
                 )
 
     @staticmethod
+    def _fill_daily_table(table: QTableWidget, groups) -> None:
+        table.setRowCount(0)
+        totals = [0, 0, 0, 0, 0]
+        for group in groups:
+            row = table.rowCount()
+            table.insertRow(row)
+            denominator = (
+                group.submitted - group.skipped - group.cancelled
+            )
+            values = (
+                group.date,
+                group.project_name,
+                str(group.submitted),
+                str(group.completed),
+                str(group.skipped),
+                str(group.cancelled),
+                str(group.open_count),
+                (
+                    f"{group.completion_rate:.1%}"
+                    if denominator
+                    else "—"
+                ),
+            )
+            for column, value in enumerate(values):
+                table.setItem(
+                    row,
+                    column,
+                    QTableWidgetItem(value),
+                )
+            for index, value in enumerate(
+                (
+                    group.submitted,
+                    group.completed,
+                    group.skipped,
+                    group.cancelled,
+                    group.open_count,
+                )
+            ):
+                totals[index] += value
+        if groups:
+            row = table.rowCount()
+            table.insertRow(row)
+            denominator = totals[0] - totals[2] - totals[3]
+            values = (
+                "合计",
+                "全部",
+                str(totals[0]),
+                str(totals[1]),
+                str(totals[2]),
+                str(totals[3]),
+                str(totals[4]),
+                (
+                    f"{totals[1] / denominator:.1%}"
+                    if denominator
+                    else "—"
+                ),
+            )
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                font = item.font()
+                font.setBold(True)
+                item.setFont(font)
+                table.setItem(row, column, item)
+
+    @staticmethod
     def _fill_user_table(
         table: QTableWidget,
         groups: tuple[GroupMetrics, ...],
@@ -614,6 +742,7 @@ class ReportsPage(QWidget):
                 str(group.attempt_count - group.failed_attempt_count),
                 str(group.failed_attempt_count),
                 str(group.generated_image_count),
+                str(group.final_image_count),
                 f"{group.generation_success_rate:.1%}",
                 f"¥{group.total_cost:.2f}",
             )

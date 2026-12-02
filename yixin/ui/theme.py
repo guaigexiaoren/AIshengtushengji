@@ -151,6 +151,14 @@ QPushButton:hover {
 QPushButton:pressed {
     background: #d6e1ef;
 }
+QPushButton:disabled,
+QPushButton#PrimaryButton:disabled,
+QPushButton#SecondaryButton:disabled,
+QPushButton#DangerButton:disabled {
+    background: #f1f4f9;
+    color: #9aa7ba;
+    border: 1px solid #dce5f2;
+}
 QPushButton#PrimaryButton {
     background: #5276e6;
     color: white;

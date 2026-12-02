@@ -24,6 +24,25 @@ class EmptyCentralRepository:
     def list_project_tasks(self, _project_id):
         return []
 
+    def get_project(self, _project_id):
+        return None
+
+    def update_project_metadata(
+        self,
+        _project_id,
+        _actor,
+        *,
+        task_type=None,
+        note=None,
+    ):
+        return None
+
+    def cancel_project(self, _project_id, _actor):
+        return None
+
+    def remaining_urgent_quota_for_owner(self, _owner_id, _day):
+        return 0
+
     def list_board_tasks(self, _actor, **_kwargs):
         return []
 
@@ -61,6 +80,9 @@ class EmptyCentralRepository:
     def skip_project(self, _project_id, _actor, reason=""):
         return 0
 
+    def list_project_attempt_operators(self, _actor):
+        return []
+
     def list_project_attempt_history(self, _actor, **_kwargs):
         return []
 
@@ -74,6 +96,9 @@ class EmptyCentralRepository:
         return []
 
     def list_users(self, role=None):
+        return []
+
+    def list_report_assignees(self, _actor):
         return []
 
     def api_key_statuses(self):

@@ -63,6 +63,7 @@ DOCS = ROOT / "docs"
 SHOTS = DOCS / "screenshots"
 SAMPLE = DOCS / "assets" / "sample"
 SHARE = SAMPLE / "share"
+SAMPLE_DATE = date(2026, 11, 23)
 FONT_PATH = Path("C:/Windows/Fonts/msyh.ttc")
 
 ACTOR = AuthUser(
@@ -113,7 +114,7 @@ def _model_image(path: Path, skin: str, cloth: str, label: str) -> None:
 def _make_share_tree() -> None:
     if SHARE.exists():
         shutil.rmtree(SHARE)
-    today = date.today()
+    today = SAMPLE_DATE
     day_dir = SHARE / "内部项目" / "春季项目" / f"{today.month}.{today.day}"
     products = {
         "DV263q25445p80723": (
@@ -171,7 +172,7 @@ def _make_share_tree() -> None:
 
 def _make_ai_results() -> None:
     """给提交记录页的第一个主任务准备共享盘 AI成品 图片。"""
-    today = date.today()
+    today = SAMPLE_DATE
     folder = (
         SHARE
         / "内部项目"
@@ -222,7 +223,7 @@ def _record(
     folder_name: str = "",
 ) -> ProjectRecord:
     now = datetime.now() - timedelta(hours=6 * project_id)
-    today = date.today()
+    today = SAMPLE_DATE
     folder = folder_name or f"{product_code}80723"
     return ProjectRecord(
         id=project_id,
@@ -421,7 +422,17 @@ def shot_task_submit(app: QApplication) -> None:
         FakeRepository([]),
         SharedPathResolver(SHARE),
         ACTOR,
+        auto_load=False,
     )
+    page.account_path.setText(
+        str(
+            SHARE
+            / "内部项目"
+            / "春季项目"
+            / f"{SAMPLE_DATE.month}.{SAMPLE_DATE.day}"
+        )
+    )
+    page.refresh()
     window = _page_window(page)
     _settle(app, 2.0)
     _prepare_product_table(page)
@@ -436,7 +447,7 @@ def shot_task_submit(app: QApplication) -> None:
     # 示例图里的共享盘路径用 UNC 写法，和实际工作环境一致，也避免临时目录路径过长。
     page.account_path.setText(
         r"\\10.6.6.6\AI作图\内部项目\春季项目"
-        f"\\{date.today().month}.{date.today().day}"
+        f"\\{SAMPLE_DATE.month}.{SAMPLE_DATE.day}"
     )
     _settle(app, 1.5)
 

@@ -98,7 +98,8 @@ main.py
 
 - `yixin/collaboration/reports.py` 负责统计聚合和 Excel 导出。
 - `yixin/ui/reports_page.py` 负责筛选、指标卡、趋势图、排行和明细展示。
-- 报表支持按任务创建时间或任务完成时间统计。
+- 报表支持按主任务完成时间（`projects.completed_at`）、子任务完成时间（`project_tasks.approved_at`）或创建时间统计；取消/无需制作不进入统计。
+- 无子任务的主任务用占位行参与主任务数和 AI 人员统计；AI 人员按主任务领取人归属。
 - 修改报表字段时，需要同步检查数据仓库查询、聚合对象、界面表格和 Excel 导出。
 
 ## 4. 数据边界

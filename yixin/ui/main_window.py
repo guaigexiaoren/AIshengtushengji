@@ -463,7 +463,12 @@ class MainWindow(QMainWindow):
         return page
 
     def _wire_page(self, label: str, page: QWidget) -> None:
-        if label == "待分配":
+        if label == "任务提交":
+            page.projects_changed.connect(self._on_projects_changed)
+        elif label == "提交记录":
+            page.edit_assets_requested.connect(self._open_project_assets)
+            page.projects_changed.connect(self._on_projects_changed)
+        elif label == "待分配":
             page.projects_claimed.connect(self._on_projects_claimed)
         elif label == "AI生图":
             page.tasks_enqueued.connect(self._on_batch_enqueued)
@@ -487,6 +492,38 @@ class MainWindow(QMainWindow):
 
     def _on_projects_claimed(self, _count: int) -> None:
         self._mark_pages_dirty("AI生图", "提交记录", "历史记录")
+
+    def _on_projects_changed(self) -> None:
+        self._mark_pages_dirty(
+            "任务提交",
+            "提交记录",
+            "待分配",
+            "AI生图",
+            "历史记录",
+            "经营报告",
+        )
+
+    def _open_project_assets(self, project) -> None:
+        if "任务提交" not in self._page_indices:
+            QMessageBox.warning(
+                self,
+                "没有权限",
+                "当前账号没有“任务提交”菜单，无法调整素材。",
+            )
+            return
+        page = self._ensure_page("任务提交")
+        try:
+            page.prepare_project_edit(project)
+        except Exception as exc:
+            QMessageBox.warning(self, "载入失败", str(exc))
+            return
+        self._dirty_pages.discard("任务提交")
+        self._select_page(page)
+        self.statusBar().showMessage(
+            f"已载入 {project.project_code}，调整素材后点击"
+            "“创建所选任务”并选择覆盖",
+            8000,
+        )
 
     def _on_templates_changed(self) -> None:
         for label in ("普通创作", "批量换装", "AI生图"):

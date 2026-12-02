@@ -556,7 +556,13 @@ class OpenAIChatImageClient:
         }
         if request.effective_resolution:
             image_config["image_size"] = request.effective_resolution
+        # Google 官方 OpenAI 兼容层读取顶层 google；
+        # 88API 等网关要求把相同配置放在 extra_body.google 里，
+        # 否则会静默忽略分辨率，默认按 1K 出图。
         payload["google"] = {"image_config": image_config}
+        payload["extra_body"] = {
+            "google": {"image_config": dict(image_config)}
+        }
         return payload
 
     def generate(self, request: ImageRequest) -> ImageApiResult:

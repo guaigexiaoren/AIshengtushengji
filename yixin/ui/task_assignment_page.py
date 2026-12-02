@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 from ..collaboration.repository import MySQLCentralRepository
 from ..collaboration.shared_paths import SharedPathResolver
 from ..collaboration.types import (
+    PROJECT_TASK_TYPE_LABELS,
     AuthUser,
     ProjectRecord,
 )
@@ -125,11 +126,12 @@ class TaskAssignmentPage(QWidget):
         project_header.addStretch(1)
         project_header.addWidget(selection_hint)
         left_layout.addLayout(project_header)
-        self.project_table = QTableWidget(0, 7)
+        self.project_table = QTableWidget(0, 8)
         self.project_table.setHorizontalHeaderLabels(
             [
                 "主任务编码",
                 "货号",
+                "类型",
                 "项目",
                 "衣服数",
                 "模特数",
@@ -152,7 +154,9 @@ class TaskAssignmentPage(QWidget):
         self.project_table.horizontalHeader().setSectionResizeMode(
             QHeaderView.ResizeMode.Interactive
         )
-        for column, width in enumerate((200, 100, 140, 70, 70, 60, 135)):
+        for column, width in enumerate(
+            (200, 100, 70, 140, 70, 70, 60, 135)
+        ):
             self.project_table.setColumnWidth(column, width)
         self.project_table.itemSelectionChanged.connect(
             self._selection_changed
@@ -161,6 +165,9 @@ class TaskAssignmentPage(QWidget):
         self.project_pagination = PaginationBar()
         self.project_pagination.page_requested.connect(
             self._project_page_requested
+        )
+        self.project_pagination.page_size_changed.connect(
+            self._project_page_size_changed
         )
         left_layout.addWidget(self.project_pagination)
         splitter.addWidget(left)
@@ -242,6 +249,10 @@ class TaskAssignmentPage(QWidget):
             values = (
                 project.project_code,
                 project.product_code or project.name,
+                PROJECT_TASK_TYPE_LABELS.get(
+                    project.task_type,
+                    project.task_type,
+                ),
                 project.project_name,
                 str(project.garment_count),
                 str(project.model_count),
@@ -294,7 +305,7 @@ class TaskAssignmentPage(QWidget):
         query = self._task_query()
         page = PageRequest(
             page=self._project_page.page,
-            page_size=100,
+            page_size=self.project_pagination.page_size,
             sort_field=self._project_sort_field,
             sort_direction=self._project_sort_direction,
         )
@@ -336,7 +347,7 @@ class TaskAssignmentPage(QWidget):
         if result.total and result.page > result.total_pages:
             self._project_page = PageRequest(
                 page=result.total_pages,
-                page_size=100,
+                page_size=self.project_pagination.page_size,
                 sort_field=self._project_sort_field,
                 sort_direction=self._project_sort_direction,
             )
@@ -361,6 +372,10 @@ class TaskAssignmentPage(QWidget):
             values = (
                 project.project_code,
                 project.product_code or project.name,
+                PROJECT_TASK_TYPE_LABELS.get(
+                    project.task_type,
+                    project.task_type,
+                ),
                 project.project_name,
                 str(project.garment_count),
                 str(project.model_count),
@@ -413,7 +428,7 @@ class TaskAssignmentPage(QWidget):
     def _filter_changed(self, *_args) -> None:
         self._project_page = PageRequest(
             page=1,
-            page_size=100,
+            page_size=self.project_pagination.page_size,
             sort_field=self._project_sort_field,
             sort_direction=self._project_sort_direction,
         )
@@ -457,22 +472,35 @@ class TaskAssignmentPage(QWidget):
     def _project_page_requested(self, page: int) -> None:
         self._project_page = PageRequest(
             page=page,
-            page_size=100,
+            page_size=self.project_pagination.page_size,
             sort_field=self._project_sort_field,
             sort_direction=self._project_sort_direction,
         )
         if self.async_mode:
             self._request_projects()
 
+    def _project_page_size_changed(self, size: int) -> None:
+        self._project_page = PageRequest(
+            page=1,
+            page_size=size,
+            sort_field=self._project_sort_field,
+            sort_direction=self._project_sort_direction,
+        )
+        if self.async_mode:
+            self._request_projects()
+        else:
+            self.refresh()
+
     def _project_sort_requested(self, column: int) -> None:
         fields = {
             0: "project_code",
             1: "product_code",
-            2: "project_name",
-            3: "garment_count",
-            4: "model_count",
-            5: "is_urgent",
-            6: "created_at",
+            2: "task_type",
+            3: "project_name",
+            4: "garment_count",
+            5: "model_count",
+            6: "is_urgent",
+            7: "created_at",
         }
         field = fields.get(column)
         if field is None:
@@ -494,7 +522,7 @@ class TaskAssignmentPage(QWidget):
         )
         self._project_page = PageRequest(
             page=1,
-            page_size=100,
+            page_size=self.project_pagination.page_size,
             sort_field=self._project_sort_field,
             sort_direction=self._project_sort_direction,
         )

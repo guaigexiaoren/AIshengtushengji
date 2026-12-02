@@ -6,7 +6,7 @@ import queue
 import re
 import threading
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -30,12 +30,14 @@ from .auth import hash_password, validate_new_password, verify_password
 from .listing import extract_listing_id
 from .product_code import parse_product_code
 from .reports import (
-    REPORT_DATE_COMPLETED,
     REPORT_DATE_CREATED,
+    REPORT_DATE_PROJECT_COMPLETED,
+    REPORT_DATE_TASK_COMPLETED,
     GroupMetrics,
     ReportData,
     ReportFilter,
     ReportTaskRow,
+    aggregate_daily_projects,
     aggregate_report,
 )
 from .types import (
@@ -2307,6 +2309,90 @@ class MySQLCentralRepository:
                     {"task_count": len(draft.pairs)},
                 )
 
+    def update_project_metadata(
+        self,
+        project_id: int,
+        actor: AuthUser,
+        *,
+        task_type: str | None = None,
+        note: str | None = None,
+    ) -> None:
+        """只修改主任务的类型/备注，不动素材、子任务和生成记录。"""
+        if task_type is not None and task_type not in PROJECT_TASK_TYPES:
+            raise ValueError("任务类型不正确")
+        if task_type is None and note is None:
+            return
+        now = utc_now()
+        with self.connection() as connection:
+            with connection.cursor() as cursor:
+                project = self._project_row_for_update(cursor, project_id)
+                if (
+                    actor.role != ROLE_ADMIN
+                    and int(project["owner_id"]) != actor.id
+                ):
+                    raise PermissionDeniedError("只能修改自己提交的项目")
+                if project["status"] in (
+                    PROJECT_COMPLETED,
+                    PROJECT_CANCELLED,
+                    PROJECT_SKIPPED,
+                ):
+                    raise StateConflictError("已结束项目不能修改")
+                old_type = project["task_type"] or PROJECT_TASK_TYPE_NORMAL
+                old_note = project["note"] or ""
+                new_type = old_type if task_type is None else task_type
+                new_note = old_note if note is None else note.strip()
+                type_changed = new_type != old_type
+                note_changed = new_note != old_note
+                if not type_changed and not note_changed:
+                    return
+                if type_changed and (
+                    project["assignee_id"] is not None
+                ):
+                    raise StateConflictError(
+                        "主任务已被领取，任务类型已锁定"
+                    )
+                if type_changed:
+                    cursor.execute(
+                        """
+                        SELECT COUNT(*) AS count FROM project_tasks
+                        WHERE project_id = %s AND status <> %s
+                        """,
+                        (project_id, TASK_AVAILABLE),
+                    )
+                    if int(cursor.fetchone()["count"]):
+                        raise StateConflictError(
+                            "主任务已被领取，任务类型已锁定"
+                        )
+                cursor.execute(
+                    """
+                    UPDATE projects
+                    SET task_type = %s, note = %s, updated_at = %s
+                    WHERE id = %s
+                    """,
+                    (new_type, new_note, now, project_id),
+                )
+                detail: dict[str, Any] = {}
+                if type_changed:
+                    detail["task_type"] = {
+                        "from": old_type,
+                        "to": new_type,
+                    }
+                if note_changed:
+                    detail["note"] = {
+                        "from": old_note,
+                        "to": new_note,
+                    }
+                self._event(
+                    cursor,
+                    project_id,
+                    None,
+                    actor.id,
+                    "project_metadata_updated",
+                    project["status"],
+                    project["status"],
+                    detail,
+                )
+
     def list_projects(
         self,
         limit: int = 5000,
@@ -3183,6 +3269,7 @@ class MySQLCentralRepository:
         sort_fields = {
             "project_code": "p.project_code",
             "product_code": "p.product_code",
+            "task_type": "p.task_type",
             "project_name": "p.project_name",
             "garment_count": "garment_count",
             "model_count": "model_count",
@@ -4728,12 +4815,19 @@ class MySQLCentralRepository:
         return listing_id
 
     def remaining_urgent_quota(self, actor: AuthUser, day: date) -> int:
+        return self.remaining_urgent_quota_for_owner(actor.id, day)
+
+    def remaining_urgent_quota_for_owner(
+        self,
+        owner_id: int,
+        day: date,
+    ) -> int:
         with self.connection() as connection:
             with connection.cursor() as cursor:
                 cursor.execute(
-                        "SELECT urgent_quota_per_day FROM users "
-                        "WHERE id = %s AND deleted_at IS NULL",
-                    (actor.id,),
+                    "SELECT urgent_quota_per_day FROM users "
+                    "WHERE id = %s AND deleted_at IS NULL",
+                    (owner_id,),
                 )
                 row = cursor.fetchone()
                 if row is None:
@@ -4745,7 +4839,7 @@ class MySQLCentralRepository:
                     WHERE owner_id = %s AND urgent_date = %s
                       AND is_urgent = 1
                     """,
-                    (actor.id, day),
+                    (owner_id, day),
                 )
                 used = int(cursor.fetchone()["count"])
                 return max(0, quota - used)
@@ -6459,9 +6553,17 @@ class MySQLCentralRepository:
                 project = self._project_row_for_update(cursor, project_id)
                 if actor.role != ROLE_ADMIN and int(project["owner_id"]) != actor.id:
                     raise PermissionDeniedError("只能取消自己提交的项目")
-                if project["status"] in (PROJECT_COMPLETED, PROJECT_CANCELLED):
+                if project["status"] in (
+                    PROJECT_COMPLETED,
+                    PROJECT_CANCELLED,
+                    PROJECT_SKIPPED,
+                ):
                     raise StateConflictError("项目已经结束")
                 if actor.role != ROLE_ADMIN:
+                    if project["assignee_id"] is not None:
+                        raise StateConflictError(
+                            "任务已被领取，请联系管理员取消项目"
+                        )
                     cursor.execute(
                         """
                         SELECT COUNT(*) AS count FROM project_tasks
@@ -6628,6 +6730,26 @@ class MySQLCentralRepository:
                 )
                 return [dict(row) for row in cursor.fetchall()]
 
+    def list_project_attempt_operators(
+        self,
+        actor: AuthUser,
+    ) -> list[dict[str, Any]]:
+        """返回历史中出现过的操作人，供历史记录按制作人员筛选。"""
+        if actor.role not in (ROLE_AI, ROLE_ADMIN):
+            raise PermissionDeniedError("当前角色不能查看项目生成历史")
+        with self.connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    SELECT DISTINCT ga.operator_id AS operator_id,
+                           u.display_name AS operator_name
+                    FROM generation_attempts ga
+                    JOIN users u ON u.id = ga.operator_id
+                    ORDER BY u.display_name, ga.operator_id
+                    """
+                )
+                return [dict(row) for row in cursor.fetchall()]
+
     def list_project_attempt_history(
         self,
         actor: AuthUser,
@@ -6676,6 +6798,9 @@ class MySQLCentralRepository:
         if query.project_name:
             conditions.append("p.project_name = %s")
             params.append(query.project_name)
+        if query.operator_id is not None:
+            conditions.append("ga.operator_id = %s")
+            params.append(int(query.operator_id))
         if query.status:
             if query.status == "manual_ps":
                 conditions.extend(
@@ -6743,6 +6868,7 @@ class MySQLCentralRepository:
         """
         sort_fields = {
             "created_at": "ga.created_at",
+            "finished_at": "ga.finished_at",
             "status": "ga.status",
             "main_code": "p.project_code",
             "secondary_code": "t.task_code",
@@ -7253,61 +7379,84 @@ class MySQLCentralRepository:
     def report(
         self,
         actor: AuthUser,
-        report_filter: ReportFilter,
+        report_filter: ReportFilter = ReportFilter(),
     ) -> ReportData:
         if actor.role != ROLE_ADMIN:
             raise PermissionDeniedError("只有管理员可以查看经营报告")
         if report_filter.date_basis not in (
-            REPORT_DATE_COMPLETED,
+            REPORT_DATE_PROJECT_COMPLETED,
+            REPORT_DATE_TASK_COMPLETED,
             REPORT_DATE_CREATED,
         ):
             raise ValueError("不支持的统计口径")
-        conditions = ["t.status <> %s"]
-        params: list[Any] = [TASK_EXPANDED]
-        date_column = (
-            "t.approved_at"
-            if report_filter.date_basis == REPORT_DATE_COMPLETED
-            else "p.created_at"
-        )
-        if report_filter.start_date:
-            conditions.append(f"{date_column} >= %s")
-            params.append(
-                local_to_utc_naive(
-                    datetime.combine(report_filter.start_date, time.min)
-                )
-            )
-        if report_filter.end_date:
-            conditions.append(f"{date_column} < %s")
-            params.append(
-                local_to_utc_naive(
-                    datetime.combine(
-                        report_filter.end_date + timedelta(days=1),
-                        time.min,
+
+        base_conditions = [
+            "p.status NOT IN (%s, %s)",
+        ]
+        base_params: list[Any] = [
+            PROJECT_CANCELLED,
+            PROJECT_SKIPPED,
+        ]
+
+        def add_range(column: str, conditions, params) -> None:
+            if report_filter.start_date:
+                conditions.append(f"{column} >= %s")
+                params.append(
+                    local_to_utc_naive(
+                        datetime.combine(
+                            report_filter.start_date,
+                            time.min,
+                        )
                     )
                 )
-            )
+            if report_filter.end_date:
+                conditions.append(f"{column} < %s")
+                params.append(
+                    local_to_utc_naive(
+                        datetime.combine(
+                            report_filter.end_date + timedelta(days=1),
+                            time.min,
+                        )
+                    )
+                )
+
+        task_conditions: list[str] = []
+        task_params: list[Any] = []
+        if report_filter.date_basis == REPORT_DATE_PROJECT_COMPLETED:
+            base_conditions.append("p.completed_at IS NOT NULL")
+            add_range("p.completed_at", base_conditions, base_params)
+        elif report_filter.date_basis == REPORT_DATE_CREATED:
+            add_range("p.created_at", base_conditions, base_params)
+        else:
+            task_conditions.append("t.status = %s")
+            task_params.append(TASK_APPROVED)
+            add_range("t.approved_at", task_conditions, task_params)
+
         if report_filter.project_scope:
-            conditions.append("p.project_scope = %s")
-            params.append(report_filter.project_scope)
+            base_conditions.append("p.project_scope = %s")
+            base_params.append(report_filter.project_scope)
         if report_filter.project_name:
-            conditions.append("p.project_name = %s")
-            params.append(report_filter.project_name)
+            base_conditions.append("p.project_name = %s")
+            base_params.append(report_filter.project_name)
         if report_filter.project_id:
-            conditions.append("p.id = %s")
-            params.append(report_filter.project_id)
+            base_conditions.append("p.id = %s")
+            base_params.append(report_filter.project_id)
         if report_filter.assignee_id:
-            conditions.append("t.assignee_id = %s")
-            params.append(report_filter.assignee_id)
+            base_conditions.append(
+                "COALESCE(p.assignee_id, t.assignee_id) = %s"
+            )
+            base_params.append(report_filter.assignee_id)
         if report_filter.model:
-            conditions.append("t.model = %s")
-            params.append(report_filter.model)
-        base_where_sql = " AND ".join(conditions)
-        report_conditions = [
-            *conditions,
-            "(t.status <> %s OR COALESCE(attempts.attempt_count, 0) > 0)",
-        ]
-        where_sql = " AND ".join(report_conditions)
-        report_params = [*params, TASK_APPROVED]
+            base_conditions.append("t.model = %s")
+            base_params.append(report_filter.model)
+
+        main_where = list(base_conditions)
+        if report_filter.date_basis == REPORT_DATE_TASK_COMPLETED:
+            main_where.append("t.id IS NOT NULL")
+        join_sql = ""
+        if task_conditions:
+            join_sql = " AND " + " AND ".join(task_conditions)
+
         attempt_params = (
             ATTEMPT_SUCCEEDED,
             ATTEMPT_FAILED,
@@ -7326,18 +7475,21 @@ class MySQLCentralRepository:
                 p.product_code,
                 p.status AS project_status,
                 p.priority,
+                p.task_type,
                 p.created_at AS project_created_at,
+                p.completed_at AS project_completed_at,
                 t.id AS task_id,
                 t.task_code,
                 t.status AS task_status,
-                t.assignee_id,
+                COALESCE(p.assignee_id, t.assignee_id) AS assignee_id,
                 owner.display_name AS owner_name,
-                COALESCE(assignee.display_name, '') AS assignee_name,
-                t.model,
-                garment.original_name AS garment_name,
-                model_asset.original_name AS model_name,
-                t.final_quantity,
-                t.claimed_at,
+                COALESCE(pa.display_name, ta.display_name, '')
+                    AS assignee_name,
+                COALESCE(t.model, '') AS model,
+                COALESCE(garment.original_name, '') AS garment_name,
+                COALESCE(model_asset.original_name, '') AS model_name,
+                COALESCE(t.final_quantity, 0) AS final_quantity,
+                COALESCE(p.claimed_at, t.claimed_at) AS claimed_at,
                 t.work_started_at,
                 t.submitted_at,
                 t.approved_at,
@@ -7350,12 +7502,16 @@ class MySQLCentralRepository:
                     AS failed_attempt_count,
                 COALESCE(attempts.provider_name, '') AS provider_name,
                 COALESCE(attempts.generation_cost, 0) AS generation_cost
-            FROM project_tasks t
-            JOIN projects p ON p.id = t.project_id
+            FROM projects p
             JOIN users owner ON owner.id = p.owner_id
-            LEFT JOIN users assignee ON assignee.id = t.assignee_id
-            JOIN project_assets garment ON garment.id = t.garment_asset_id
-            JOIN project_assets model_asset ON model_asset.id = t.model_asset_id
+            LEFT JOIN users pa ON pa.id = p.assignee_id
+            LEFT JOIN project_tasks t
+                ON t.project_id = p.id{join_sql}
+            LEFT JOIN users ta ON ta.id = t.assignee_id
+            LEFT JOIN project_assets garment
+                ON garment.id = t.garment_asset_id
+            LEFT JOIN project_assets model_asset
+                ON model_asset.id = t.model_asset_id
             LEFT JOIN (
                 SELECT
                     task_id,
@@ -7384,144 +7540,163 @@ class MySQLCentralRepository:
                   AND model <> 'manual_ps'
                 GROUP BY task_id
             ) attempts ON attempts.task_id = t.id
-            WHERE {where_sql}
+            WHERE {' AND '.join(main_where)}
             ORDER BY p.created_at, p.id, t.task_no
         """
         with self.connection() as connection:
             with connection.cursor() as cursor:
                 cursor.execute(
                     query,
-                    (*attempt_params, *report_params),
+                    (
+                        *attempt_params,
+                        *task_params,
+                        *base_params,
+                    ),
                 )
-                rows = [
-                    ReportTaskRow(
-                        project_id=int(row["project_id"]),
-                        project_code=row["project_code"],
-                        project_scope=row["project_scope"],
-                        project_name=row["project_name"],
-                        product_code=row["product_code"],
-                        project_status=row["project_status"],
-                        priority=row["priority"],
-                        task_id=int(row["task_id"]),
-                        task_code=row["task_code"],
-                        task_status=row["task_status"],
-                        assignee_id=(
-                            int(row["assignee_id"])
-                            if row["assignee_id"] is not None
-                            else None
-                        ),
-                        owner_name=row["owner_name"],
-                        assignee_name=row["assignee_name"],
-                        model=row["model"],
-                        garment_name=row["garment_name"],
-                        model_name=row["model_name"],
-                        final_quantity=int(row["final_quantity"] or 0),
-                        generated_image_count=int(
-                            row["generated_image_count"] or 0
-                        ),
-                        attempt_count=int(row["attempt_count"] or 0),
-                        successful_attempt_count=int(
-                            row["successful_attempt_count"] or 0
-                        ),
-                        failed_attempt_count=int(
-                            row["failed_attempt_count"] or 0
-                        ),
-                        generation_cost=Decimal(
-                            str(row["generation_cost"] or 0)
-                        ),
-                        project_created_at=row["project_created_at"],
-                        claimed_at=row["claimed_at"],
-                        work_started_at=row["work_started_at"],
-                        submitted_at=row["submitted_at"],
-                        approved_at=row["approved_at"],
-                        provider_name=row["provider_name"] or "",
+                rows = []
+                for row in cursor.fetchall():
+                    task_id = (
+                        int(row["task_id"])
+                        if row["task_id"] is not None
+                        else None
                     )
-                    for row in cursor.fetchall()
+                    rows.append(
+                        ReportTaskRow(
+                            project_id=int(row["project_id"]),
+                            project_code=row["project_code"],
+                            project_scope=row["project_scope"],
+                            project_name=row["project_name"],
+                            product_code=row["product_code"],
+                            project_status=row["project_status"],
+                            priority=row["priority"],
+                            task_id=task_id,
+                            task_code=row["task_code"] or "",
+                            task_status=row["task_status"] or "",
+                            assignee_id=(
+                                int(row["assignee_id"])
+                                if row["assignee_id"] is not None
+                                else None
+                            ),
+                            owner_name=row["owner_name"],
+                            assignee_name=row["assignee_name"],
+                            model=row["model"],
+                            garment_name=row["garment_name"],
+                            model_name=row["model_name"],
+                            final_quantity=int(
+                                row["final_quantity"] or 0
+                            ),
+                            generated_image_count=int(
+                                row["generated_image_count"] or 0
+                            ),
+                            attempt_count=int(
+                                row["attempt_count"] or 0
+                            ),
+                            successful_attempt_count=int(
+                                row["successful_attempt_count"] or 0
+                            ),
+                            failed_attempt_count=int(
+                                row["failed_attempt_count"] or 0
+                            ),
+                            generation_cost=Decimal(
+                                str(row["generation_cost"] or 0)
+                            ),
+                            project_created_at=row[
+                                "project_created_at"
+                            ],
+                            claimed_at=row["claimed_at"],
+                            work_started_at=row["work_started_at"],
+                            submitted_at=row["submitted_at"],
+                            approved_at=row["approved_at"],
+                            provider_name=row["provider_name"] or "",
+                            project_completed_at=row[
+                                "project_completed_at"
+                            ],
+                            task_type=row["task_type"] or "normal",
+                        )
+                    )
+                provider_where = [
+                    *base_conditions,
+                    *task_conditions,
+                    "t.status NOT IN (%s, %s, %s)",
                 ]
                 provider_query = f"""
                     SELECT
-                        providers.provider_name,
-                        providers.model,
+                        COALESCE(
+                            NULLIF(ga.provider_name, ''),
+                            '历史/未记录'
+                        ) AS provider_name,
+                        ga.model,
                         COUNT(DISTINCT p.id) AS project_count,
                         COUNT(DISTINCT t.id) AS task_count,
-                        COUNT(
-                            DISTINCT CASE WHEN t.status = %s
-                                THEN t.id END
-                        ) AS approved_task_count,
-                        SUM(
-                            CASE WHEN t.status = %s
-                                THEN t.final_quantity ELSE 0 END
-                        ) AS final_image_count,
-                        SUM(providers.successful_attempt_count)
+                        SUM(ga.status = %s)
                             AS successful_attempt_count,
-                        SUM(providers.failed_attempt_count)
-                            AS failed_attempt_count,
-                        SUM(providers.generated_image_count)
-                            AS generated_image_count,
-                        SUM(providers.generation_cost) AS generation_cost
-                    FROM (
-                        SELECT
-                            ga.task_id,
-                            COALESCE(
-                                NULLIF(ga.provider_name, ''),
-                                '历史/未记录'
-                            ) AS provider_name,
-                            ga.model,
-                            SUM(ga.status = %s) AS successful_attempt_count,
-                            SUM(ga.status = %s) AS failed_attempt_count,
-                            SUM(
-                                CASE WHEN ga.status = %s
-                                    THEN ga.generated_image_count
-                                    ELSE 0 END
-                            ) AS generated_image_count,
-                            SUM(
-                                CASE WHEN ga.status = %s
-                                    THEN ga.generated_image_count
-                                        * ga.unit_price
-                                    ELSE 0 END
-                            ) AS generation_cost
-                        FROM generation_attempts ga
-                        JOIN project_tasks t ON t.id = ga.task_id
-                        JOIN projects p ON p.id = t.project_id
-                        WHERE {base_where_sql}
-                          AND ga.status IN (%s, %s)
-                          AND ga.model <> 'manual_ps'
-                        GROUP BY ga.task_id, provider_name, ga.model
-                    ) providers
-                    JOIN project_tasks t ON t.id = providers.task_id
+                        SUM(ga.status = %s) AS failed_attempt_count,
+                        SUM(
+                            CASE WHEN ga.status = %s
+                                THEN ga.generated_image_count
+                                ELSE 0 END
+                        ) AS generated_image_count,
+                        SUM(
+                            CASE WHEN ga.status = %s
+                                THEN ga.generated_image_count
+                                    * ga.unit_price
+                                ELSE 0 END
+                        ) AS generation_cost,
+                        COALESCE(SUM(f.final_count), 0)
+                            AS final_image_count
+                    FROM generation_attempts ga
+                    JOIN project_tasks t ON t.id = ga.task_id
                     JOIN projects p ON p.id = t.project_id
-                    GROUP BY providers.provider_name, providers.model
+                    LEFT JOIN (
+                        SELECT attempt_id, COUNT(*) AS final_count
+                        FROM generation_results
+                        WHERE is_final = 1
+                          AND source_type <> 'manual_ps'
+                        GROUP BY attempt_id
+                    ) f ON f.attempt_id = ga.id
+                    WHERE {' AND '.join(provider_where)}
+                      AND ga.status IN (%s, %s)
+                      AND ga.model <> 'manual_ps'
+                    GROUP BY provider_name, ga.model
                     ORDER BY generated_image_count DESC,
-                             providers.provider_name
+                             provider_name
                 """
                 cursor.execute(
                     provider_query,
                     (
-                        TASK_APPROVED,
-                        TASK_APPROVED,
                         ATTEMPT_SUCCEEDED,
                         ATTEMPT_FAILED,
                         ATTEMPT_SUCCEEDED,
                         ATTEMPT_SUCCEEDED,
-                        *params,
+                        *base_params,
+                        *task_params,
+                        TASK_CANCELLED,
+                        TASK_SKIPPED,
+                        TASK_EXPANDED,
                         ATTEMPT_SUCCEEDED,
                         ATTEMPT_FAILED,
                     ),
                 )
                 provider_groups = []
                 for row in cursor.fetchall():
-                    attempts = int(row["successful_attempt_count"] or 0) + int(
-                        row["failed_attempt_count"] or 0
-                    )
+                    attempts = int(
+                        row["successful_attempt_count"] or 0
+                    ) + int(row["failed_attempt_count"] or 0)
                     provider_groups.append(
                         GroupMetrics(
-                            key=f"{row['provider_name']}:{row['model']}",
-                            label=f"{row['provider_name']} / {row['model']}",
-                            project_count=int(row["project_count"] or 0),
-                            task_count=int(row["task_count"] or 0),
-                            approved_task_count=int(
-                                row["approved_task_count"] or 0
+                            key=(
+                                f"{row['provider_name']}:"
+                                f"{row['model']}"
                             ),
+                            label=(
+                                f"{row['provider_name']} / "
+                                f"{row['model']}"
+                            ),
+                            project_count=int(
+                                row["project_count"] or 0
+                            ),
+                            task_count=int(row["task_count"] or 0),
+                            approved_task_count=0,
                             final_image_count=int(
                                 row["final_image_count"] or 0
                             ),
@@ -7533,7 +7708,10 @@ class MySQLCentralRepository:
                                 row["failed_attempt_count"] or 0
                             ),
                             generation_success_rate=(
-                                int(row["successful_attempt_count"] or 0)
+                                int(
+                                    row["successful_attempt_count"]
+                                    or 0
+                                )
                                 / attempts
                                 if attempts
                                 else 0.0
@@ -7549,11 +7727,51 @@ class MySQLCentralRepository:
                             average_production_seconds=0.0,
                         )
                     )
-        return aggregate_report(
+                daily_conditions: list[str] = []
+                daily_params: list[Any] = []
+                add_range("p.created_at", daily_conditions, daily_params)
+                if report_filter.project_scope:
+                    daily_conditions.append("p.project_scope = %s")
+                    daily_params.append(report_filter.project_scope)
+                if report_filter.project_name:
+                    daily_conditions.append("p.project_name = %s")
+                    daily_params.append(report_filter.project_name)
+                if report_filter.project_id:
+                    daily_conditions.append("p.id = %s")
+                    daily_params.append(report_filter.project_id)
+                if report_filter.assignee_id:
+                    daily_conditions.append("p.assignee_id = %s")
+                    daily_params.append(report_filter.assignee_id)
+                if report_filter.model:
+                    daily_conditions.append(
+                        "EXISTS ("
+                        "SELECT 1 FROM project_tasks dt "
+                        "WHERE dt.project_id = p.id "
+                        "AND dt.model = %s)"
+                    )
+                    daily_params.append(report_filter.model)
+                daily_where = (
+                    " AND ".join(daily_conditions)
+                    if daily_conditions
+                    else "1 = 1"
+                )
+                cursor.execute(
+                    f"""
+                    SELECT p.created_at, p.status, p.project_name
+                    FROM projects p
+                    WHERE {daily_where}
+                    """,
+                    tuple(daily_params),
+                )
+                daily_projects = aggregate_daily_projects(
+                    cursor.fetchall()
+                )
+        data = aggregate_report(
             rows,
             date_basis=report_filter.date_basis,
             by_model=tuple(provider_groups),
         )
+        return replace(data, daily_projects=daily_projects)
 
     def list_report_project_options(
         self,
@@ -7575,6 +7793,33 @@ class MySQLCentralRepository:
                     (row["project_scope"], row["project_name"])
                     for row in cursor.fetchall()
                 ]
+
+    def list_report_assignees(
+        self,
+        actor: AuthUser,
+    ) -> list[AuthUser]:
+        if actor.role != ROLE_ADMIN:
+            raise PermissionDeniedError("只有管理员可以查看经营报告")
+        with self.connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    SELECT u.*
+                    FROM users u
+                    WHERE u.deleted_at IS NULL
+                      AND u.is_active = 1
+                      AND (
+                          u.role = %s
+                          OR EXISTS (
+                              SELECT 1 FROM projects p
+                              WHERE p.assignee_id = u.id
+                          )
+                      )
+                    ORDER BY u.role, u.display_name
+                    """,
+                    (ROLE_AI,),
+                )
+                return [_auth_user(row) for row in cursor.fetchall()]
 
     @staticmethod
     def _validate_draft(draft: ProjectDraft) -> None:

@@ -149,9 +149,18 @@ class ProviderRouterTests(unittest.TestCase):
             captured["auth"],
             "Bearer sk-test-123456",
         )
+        expected_config = {
+            "aspect_ratio": "3:4",
+            "image_size": "2K",
+        }
+        # Google 官方兼容层读顶层 google；88API 要求 extra_body.google。
         self.assertEqual(
             captured["payload"]["google"]["image_config"],
-            {"aspect_ratio": "3:4", "image_size": "2K"},
+            expected_config,
+        )
+        self.assertEqual(
+            captured["payload"]["extra_body"]["google"]["image_config"],
+            expected_config,
         )
         self.assertEqual(
             captured["payload"]["messages"][0]["content"][1]["type"],

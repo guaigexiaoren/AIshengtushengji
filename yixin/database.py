@@ -577,6 +577,7 @@ class Database:
             "mode": "mode",
             "model": "model",
             "created_at": "created_at",
+            "finished_at": "finished_at",
             "updated_at": "updated_at",
             "kind": "'ordinary'",
             "result_count": "result_count",

@@ -5,6 +5,7 @@ from pathlib import Path
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -24,6 +25,10 @@ from PySide6.QtWidgets import (
 )
 
 from ..collaboration.listing import extract_listing_id
+from ..collaboration.types import (
+    PROJECT_TASK_TYPE_LABELS,
+    PROJECT_TASK_TYPES,
+)
 from ..database import Database
 from ..settings import (
     AUTO_STRATEGIES,
@@ -91,6 +96,81 @@ class ListingConfirmDialog(QDialog):
 
     def listing_url(self) -> str:
         return self.url_edit.text().strip()
+
+
+class ProjectEditDialog(QDialog):
+    """修改主任务的类型、备注和加急。"""
+
+    def __init__(
+        self,
+        *,
+        project_code: str,
+        task_type: str,
+        note: str,
+        is_urgent: bool,
+        type_locked: bool,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("修改任务信息")
+        self.setMinimumWidth(520)
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        self.task_type_combo = QComboBox()
+        for value in PROJECT_TASK_TYPES:
+            self.task_type_combo.addItem(
+                PROJECT_TASK_TYPE_LABELS[value],
+                value,
+            )
+        index = self.task_type_combo.findData(task_type)
+        self.task_type_combo.setCurrentIndex(max(0, index))
+        if type_locked:
+            self.task_type_combo.setEnabled(False)
+            self.task_type_combo.setToolTip(
+                "AI 制作人员已领取，任务类型已锁定"
+            )
+        self.note_edit = QTextEdit()
+        self.note_edit.setPlainText(note or "")
+        self.note_edit.setFixedHeight(90)
+        self.urgent_checkbox = QCheckBox("设为加急")
+        self.urgent_checkbox.setChecked(bool(is_urgent))
+        form.addRow("任务编码", QLabel(project_code))
+        form.addRow("类型", self.task_type_combo)
+        form.addRow("备注", self.note_edit)
+        form.addRow("加急", self.urgent_checkbox)
+        layout.addLayout(form)
+        if type_locked:
+            hint = QLabel(
+                "AI 制作人员已领取，任务类型和素材已锁定，"
+                "只能修改备注和加急。"
+            )
+        else:
+            hint = QLabel(
+                "衣服图/模特图请返回列表点“调整素材”，"
+                "在任务提交页修改后重新覆盖。"
+            )
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#69768c;")
+        layout.addWidget(hint)
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        cancel = QPushButton("取消")
+        save = QPushButton("保存")
+        save.setObjectName("PrimaryButton")
+        buttons.addWidget(cancel)
+        buttons.addWidget(save)
+        layout.addLayout(buttons)
+        cancel.clicked.connect(self.reject)
+        save.clicked.connect(self.accept)
+
+    def task_type(self) -> str:
+        return self.task_type_combo.currentData() or PROJECT_TASK_TYPES[0]
+
+    def note(self) -> str:
+        return self.note_edit.toPlainText().strip()
+
+    def is_urgent(self) -> bool:
+        return self.urgent_checkbox.isChecked()
 
 
 class SettingsDialog(QDialog):

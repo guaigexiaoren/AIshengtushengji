@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import date, timedelta
 from pathlib import Path
 
-from PySide6.QtCore import QTimer, Qt, QUrl
+from PySide6.QtCore import QTimer, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -48,7 +48,7 @@ from ..paging import PageRequest, PageResult, TaskQuery
 from .async_queries import get_query_runner
 from .components import FilterBar
 from .date_filter import OptionalDateEdit
-from .dialogs import ListingConfirmDialog
+from .dialogs import ListingConfirmDialog, ProjectEditDialog
 from .image_preview import ImagePreviewPane
 from .pagination_bar import PaginationBar
 from .widgets import scan_image_inputs
@@ -56,12 +56,15 @@ from .widgets import scan_image_inputs
 VIEW_TITLES = {
     "records": (
         "提交记录",
-        "只读查看主任务，可查看共享盘 AI 成品并确认上架。",
+        "查看主任务和共享盘 AI 成品，可修改信息、取消任务并确认上架。",
     ),
 }
 
 
 class SubmissionListPage(QWidget):
+    edit_assets_requested = Signal(object)
+    projects_changed = Signal()
+
     def __init__(
         self,
         repository: MySQLCentralRepository,
@@ -234,6 +237,9 @@ class SubmissionListPage(QWidget):
         self.project_pagination.page_requested.connect(
             self._project_page_requested
         )
+        self.project_pagination.page_size_changed.connect(
+            self._project_page_size_changed
+        )
         left_layout.addWidget(self.project_pagination)
         splitter.addWidget(left)
 
@@ -296,6 +302,20 @@ class SubmissionListPage(QWidget):
             self._info_labels[key] = value
         grid.setColumnStretch(1, 1)
         layout.addWidget(group)
+        manage_row = QHBoxLayout()
+        self.edit_button = QPushButton("修改信息")
+        self.edit_button.setObjectName("SecondaryButton")
+        self.edit_button.clicked.connect(self._edit_project_info)
+        self.edit_assets_button = QPushButton("调整素材")
+        self.edit_assets_button.setObjectName("SecondaryButton")
+        self.edit_assets_button.clicked.connect(self._request_edit_assets)
+        self.cancel_task_button = QPushButton("取消任务")
+        self.cancel_task_button.setObjectName("DangerButton")
+        self.cancel_task_button.clicked.connect(self._cancel_project)
+        manage_row.addWidget(self.edit_button)
+        manage_row.addWidget(self.edit_assets_button)
+        manage_row.addWidget(self.cancel_task_button)
+        layout.addLayout(manage_row)
         self.listing_button = QPushButton("确认上架")
         self.listing_button.setObjectName("PrimaryButton")
         self.listing_button.setMinimumHeight(46)
@@ -341,7 +361,7 @@ class SubmissionListPage(QWidget):
         self._pending_project_selection = current.id if current else None
         self._project_page = PageRequest(
             page=1,
-            page_size=100,
+            page_size=self.project_pagination.page_size,
             sort_field=self._project_sort_field,
             sort_direction=self._project_sort_direction,
         )
@@ -441,7 +461,7 @@ class SubmissionListPage(QWidget):
         if result.total and result.page > result.total_pages:
             self._project_page = PageRequest(
                 page=result.total_pages,
-                page_size=100,
+                page_size=self.project_pagination.page_size,
                 sort_field=self._project_sort_field,
                 sort_direction=self._project_sort_direction,
             )
@@ -531,7 +551,7 @@ class SubmissionListPage(QWidget):
     def _filter_changed(self, *_args) -> None:
         self._project_page = PageRequest(
             page=1,
-            page_size=100,
+            page_size=self.project_pagination.page_size,
             sort_field=self._project_sort_field,
             sort_direction=self._project_sort_direction,
         )
@@ -552,7 +572,20 @@ class SubmissionListPage(QWidget):
     def _project_page_requested(self, page: int) -> None:
         self._project_page = PageRequest(
             page=page,
-            page_size=100,
+            page_size=self.project_pagination.page_size,
+            sort_field=self._project_sort_field,
+            sort_direction=self._project_sort_direction,
+        )
+        self._pending_project_selection = None
+        if self.async_mode:
+            self._request_project_page()
+        else:
+            self._load_projects_sync()
+
+    def _project_page_size_changed(self, size: int) -> None:
+        self._project_page = PageRequest(
+            page=1,
+            page_size=size,
             sort_field=self._project_sort_field,
             sort_direction=self._project_sort_direction,
         )
@@ -594,7 +627,7 @@ class SubmissionListPage(QWidget):
         )
         self._project_page = PageRequest(
             page=1,
-            page_size=100,
+            page_size=self.project_pagination.page_size,
             sort_field=self._project_sort_field,
             sort_direction=self._project_sort_direction,
         )
@@ -671,7 +704,78 @@ class SubmissionListPage(QWidget):
         if label is not None:
             label.setText(value or "-")
 
+    def _can_manage(self, project: ProjectRecord) -> bool:
+        return (
+            self.actor.role == ROLE_ADMIN
+            or project.owner_id == self.actor.id
+        )
+
+    @staticmethod
+    def _project_is_ended(project: ProjectRecord) -> bool:
+        return project.status in (
+            PROJECT_COMPLETED,
+            PROJECT_CANCELLED,
+            PROJECT_SKIPPED,
+        )
+
+    @staticmethod
+    def _project_is_claimed(project: ProjectRecord) -> bool:
+        if project.status != PROJECT_SUBMITTED:
+            return True
+        return bool(
+            project.assignee_id
+            or project.assignee_names
+            or project.approved_count
+            or project.awaiting_count
+        )
+
+    def _update_manage_buttons(self, project: ProjectRecord | None) -> None:
+        if project is None:
+            self.edit_button.setEnabled(False)
+            self.edit_assets_button.setEnabled(False)
+            self.cancel_task_button.setEnabled(False)
+            self.edit_button.setToolTip("")
+            self.edit_assets_button.setToolTip("")
+            self.cancel_task_button.setToolTip("")
+            return
+        manageable = self._can_manage(project)
+        ended = self._project_is_ended(project)
+        claimed = self._project_is_claimed(project)
+        is_admin = self.actor.role == ROLE_ADMIN
+        self.edit_button.setText(
+            "修改备注/加急" if claimed else "修改信息"
+        )
+        self.edit_button.setEnabled(manageable and not ended)
+        self.edit_assets_button.setEnabled(
+            manageable and not ended and not claimed
+        )
+        self.cancel_task_button.setEnabled(
+            manageable and not ended and (is_admin or not claimed)
+        )
+        if not manageable:
+            reason = "只有提交该任务的运营或管理员可以操作"
+        elif ended:
+            reason = "任务已结束"
+        else:
+            reason = ""
+        self.edit_button.setToolTip(reason)
+        if not manageable or ended:
+            assets_reason = reason
+        elif claimed:
+            assets_reason = "AI 制作人员已领取，素材已锁定"
+        else:
+            assets_reason = ""
+        self.edit_assets_button.setToolTip(assets_reason)
+        if not manageable or ended:
+            cancel_reason = reason
+        elif claimed and not is_admin:
+            cancel_reason = "任务已被领取，请联系管理员取消"
+        else:
+            cancel_reason = ""
+        self.cancel_task_button.setToolTip(cancel_reason)
+
     def _render_project_info(self, project: ProjectRecord) -> None:
+        self._update_manage_buttons(project)
         self._set_info(
             "product_code",
             project.product_code or project.name,
@@ -754,6 +858,7 @@ class SubmissionListPage(QWidget):
         self.listing_button.style().polish(self.listing_button)
 
     def _clear_details(self) -> None:
+        self._update_manage_buttons(None)
         for label in self._info_labels.values():
             label.setText("-")
         self.listing_button.setEnabled(False)
@@ -820,6 +925,135 @@ class SubmissionListPage(QWidget):
             return
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
 
+    def _reload_projects(self, project_id: int | None) -> None:
+        self._pending_project_selection = project_id
+        if self.async_mode:
+            self._request_project_page()
+        else:
+            self._load_projects_sync()
+
+    def _edit_project_info(self) -> None:
+        project = self._current_project()
+        if (
+            project is None
+            or not self._can_manage(project)
+            or self._project_is_ended(project)
+        ):
+            return
+        claimed = self._project_is_claimed(project)
+        dialog = ProjectEditDialog(
+            project_code=project.project_code,
+            task_type=project.task_type,
+            note=project.note or "",
+            is_urgent=project.is_urgent,
+            type_locked=claimed,
+            parent=self,
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        new_type = project.task_type if claimed else dialog.task_type()
+        new_note = dialog.note()
+        new_urgent = dialog.is_urgent()
+        updates: dict[str, object] = {}
+        if new_type != project.task_type:
+            updates["task_type"] = new_type
+        if new_note != (project.note or "").strip():
+            updates["note"] = new_note
+        urgent_changed = new_urgent != project.is_urgent
+        if not updates and not urgent_changed:
+            return
+        if urgent_changed and new_urgent and not project.is_urgent:
+            try:
+                remaining = self.repository.remaining_urgent_quota_for_owner(
+                    project.owner_id,
+                    date.today(),
+                )
+            except Exception as exc:
+                QMessageBox.warning(self, "修改失败", str(exc))
+                return
+            if remaining < 1:
+                QMessageBox.warning(
+                    self,
+                    "加急额度不足",
+                    "该运营今天的加急额度已用完，"
+                    "请先取消其他加急或联系管理员调整额度。",
+                )
+                return
+        metadata_saved = False
+        if updates:
+            try:
+                self.repository.update_project_metadata(
+                    project.id,
+                    self.actor,
+                    **updates,
+                )
+            except Exception as exc:
+                QMessageBox.warning(self, "修改失败", str(exc))
+                self._reload_projects(project.id)
+                return
+            metadata_saved = True
+        if urgent_changed:
+            try:
+                self.repository.set_project_urgent(
+                    project.id,
+                    self.actor,
+                    new_urgent,
+                )
+            except Exception as exc:
+                if metadata_saved:
+                    self.projects_changed.emit()
+                    message = (
+                        "任务类型/备注已保存，但加急修改失败：\n"
+                        f"{exc}"
+                    )
+                else:
+                    message = f"加急修改失败：\n{exc}"
+                QMessageBox.warning(self, "修改失败", message)
+                self._reload_projects(project.id)
+                return
+        self.projects_changed.emit()
+        self._reload_projects(project.id)
+
+    def _request_edit_assets(self) -> None:
+        project = self._current_project()
+        if (
+            project is None
+            or not self._can_manage(project)
+            or self._project_is_ended(project)
+            or self._project_is_claimed(project)
+        ):
+            return
+        self.edit_assets_requested.emit(project)
+
+    def _cancel_project(self) -> None:
+        project = self._current_project()
+        if project is None or not self._can_manage(project):
+            return
+        if self._project_is_ended(project):
+            return
+        if (
+            self._project_is_claimed(project)
+            and self.actor.role != ROLE_ADMIN
+        ):
+            return
+        answer = QMessageBox.question(
+            self,
+            "取消任务",
+            f"确认取消主任务 {project.project_code} 吗？\n\n"
+            "取消只把任务标记为“已取消”，不会删除共享盘 AI 成品、"
+            "历史记录和已经产生的图片。",
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self.repository.cancel_project(project.id, self.actor)
+        except Exception as exc:
+            QMessageBox.warning(self, "取消失败", str(exc))
+            self._reload_projects(project.id)
+            return
+        self.projects_changed.emit()
+        self._reload_projects(project.id)
+
     def _confirm_listing(self) -> None:
         project = self._current_project()
         if project is None:
@@ -836,8 +1070,5 @@ class SubmissionListPage(QWidget):
         except Exception as exc:
             QMessageBox.warning(self, "确认上架失败", str(exc))
             return
-        self._pending_project_selection = project.id
-        if self.async_mode:
-            self._request_project_page()
-        else:
-            self._load_projects_sync()
+        self.projects_changed.emit()
+        self._reload_projects(project.id)

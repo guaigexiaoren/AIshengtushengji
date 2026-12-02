@@ -10,7 +10,10 @@ from yixin.collaboration.repository import (
     PermissionDeniedError,
     StateConflictError,
 )
-from yixin.collaboration.reports import ReportFilter
+from yixin.collaboration.reports import (
+    REPORT_DATE_TASK_COMPLETED,
+    ReportFilter,
+)
 from yixin.collaboration.reports import REPORT_DATE_CREATED
 from yixin.collaboration.types import (
     GeneratedResultInput,
@@ -22,7 +25,7 @@ from yixin.collaboration.types import (
     TASK_AVAILABLE,
     TASK_CLAIMED,
 )
-from yixin.paging import PageRequest, TaskQuery
+from yixin.paging import HistoryQuery, PageRequest, TaskQuery
 
 
 MYSQL_ENV = {
@@ -428,6 +431,27 @@ class MySQLIntegrationTests(unittest.TestCase):
                 "集成项目",
             )
             self.assertEqual(int(history_row["result_count"]), 1)
+            operators = repository.list_project_attempt_operators(admin)
+            self.assertIn(
+                int(attempt.operator_id),
+                [int(row["operator_id"]) for row in operators],
+            )
+            filtered_page = repository.list_project_attempt_history_page(
+                admin,
+                HistoryQuery(operator_id=attempt.operator_id),
+                PageRequest(page=1, page_size=100),
+            )
+            self.assertIn(
+                attempt.id,
+                [int(row["id"]) for row in filtered_page.items],
+            )
+            self.assertEqual(filtered_page.total, len(filtered_page.items))
+            self.assertTrue(
+                all(
+                    int(row["operator_id"]) == int(attempt.operator_id)
+                    for row in filtered_page.items
+                )
+            )
             self.assertEqual(
                 len(repository.list_attempt_results(attempt.id)),
                 1,
@@ -448,7 +472,9 @@ class MySQLIntegrationTests(unittest.TestCase):
             self.assertEqual(
                 repository.report(
                     admin,
-                    ReportFilter(),
+                    ReportFilter(
+                        date_basis=REPORT_DATE_TASK_COMPLETED
+                    ),
                 ).summary.total_cost,
                 Decimal("2.5000"),
             )

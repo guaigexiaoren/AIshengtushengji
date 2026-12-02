@@ -10,11 +10,33 @@ from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill
 
 from ..time_utils import utc_naive_to_local
-from .types import PROJECT_COMPLETED, PROJECT_SCOPE_LABELS, TASK_APPROVED
+from .types import (
+    PROJECT_CANCELLED,
+    PROJECT_COMPLETED,
+    PROJECT_SCOPE_LABELS,
+    PROJECT_SKIPPED,
+    PROJECT_STATUS_LABELS,
+    PROJECT_TASK_TYPE_LABELS,
+    TASK_APPROVED,
+    TASK_CANCELLED,
+    TASK_EXPANDED,
+    TASK_SKIPPED,
+    TASK_STATUS_LABELS,
+)
 
 
-REPORT_DATE_COMPLETED = "completed"
+REPORT_DATE_PROJECT_COMPLETED = "project_completed"
+REPORT_DATE_TASK_COMPLETED = "task_completed"
 REPORT_DATE_CREATED = "created"
+REPORT_DATE_COMPLETED = REPORT_DATE_PROJECT_COMPLETED
+REPORT_DATE_BASIS_LABELS = {
+    REPORT_DATE_PROJECT_COMPLETED: "按主任务完成时间",
+    REPORT_DATE_TASK_COMPLETED: "按子任务完成时间",
+    REPORT_DATE_CREATED: "按创建时间",
+}
+EXCLUDED_TASK_STATUSES = frozenset(
+    {TASK_CANCELLED, TASK_SKIPPED, TASK_EXPANDED}
+)
 
 
 @dataclass(frozen=True)
@@ -38,7 +60,7 @@ class ReportTaskRow:
     product_code: str
     project_status: str
     priority: str
-    task_id: int
+    task_id: int | None
     task_code: str
     task_status: str
     assignee_id: int | None
@@ -59,6 +81,8 @@ class ReportTaskRow:
     submitted_at: datetime | None
     approved_at: datetime | None
     provider_name: str = ""
+    project_completed_at: datetime | None = None
+    task_type: str = "normal"
 
 
 @dataclass(frozen=True)
@@ -101,6 +125,22 @@ class GroupMetrics:
 
 
 @dataclass(frozen=True)
+class DailyProjectMetrics:
+    date: str
+    project_name: str
+    submitted: int
+    completed: int
+    skipped: int
+    cancelled: int
+    open_count: int
+
+    @property
+    def completion_rate(self) -> float:
+        denominator = self.submitted - self.skipped - self.cancelled
+        return self.completed / denominator if denominator else 0.0
+
+
+@dataclass(frozen=True)
 class ReportData:
     rows: tuple[ReportTaskRow, ...]
     summary: SummaryMetrics
@@ -108,6 +148,10 @@ class ReportData:
     by_user: tuple[GroupMetrics, ...]
     by_model: tuple[GroupMetrics, ...]
     by_date: tuple[GroupMetrics, ...]
+    date_basis: str = REPORT_DATE_PROJECT_COMPLETED
+    excluded_task_count: int = 0
+    excluded_project_count: int = 0
+    daily_projects: tuple[DailyProjectMetrics, ...] = ()
 
 
 def calculate_duration_seconds(
@@ -125,35 +169,79 @@ def aggregate_report(
     date_basis: str = REPORT_DATE_COMPLETED,
     by_model: tuple[GroupMetrics, ...] | None = None,
 ) -> ReportData:
-    approved = [row for row in rows if row.task_status == TASK_APPROVED]
-    project_count = len({row.project_id for row in rows})
+    raw_project_ids = {row.project_id for row in rows}
+    excluded_task_count = sum(
+        1
+        for row in rows
+        if row.task_id is not None
+        and row.task_status in EXCLUDED_TASK_STATUSES
+    )
+    included = [
+        row
+        for row in rows
+        if row.project_status not in (PROJECT_CANCELLED, PROJECT_SKIPPED)
+        and (
+            row.task_id is None
+            or row.task_status not in EXCLUDED_TASK_STATUSES
+        )
+    ]
+    task_rows = [row for row in included if row.task_id is not None]
+    approved = [
+        row for row in task_rows if row.task_status == TASK_APPROVED
+    ]
+    project_ids = {row.project_id for row in included}
+    project_count = len(project_ids)
     completed_project_count = len(
         {
             row.project_id
-            for row in rows
+            for row in included
             if row.project_status == PROJECT_COMPLETED
         }
     )
-    total_cost = sum((row.generation_cost for row in rows), Decimal("0"))
+    total_cost = sum(
+        (row.generation_cost for row in included),
+        Decimal("0"),
+    )
     final_image_count = sum(row.final_quantity for row in approved)
     generated_image_count = sum(
-        row.generated_image_count for row in rows
+        row.generated_image_count for row in included
     )
-    attempt_count = sum(row.attempt_count for row in rows)
+    attempt_count = sum(row.attempt_count for row in included)
     successful_attempt_count = sum(
-        row.successful_attempt_count for row in rows
+        row.successful_attempt_count for row in included
     )
-    failed_attempt_count = sum(row.failed_attempt_count for row in rows)
-    tasks_with_attempts = sum(row.attempt_count > 0 for row in rows)
+    failed_attempt_count = sum(
+        row.failed_attempt_count for row in included
+    )
+    tasks_with_attempts = sum(
+        row.attempt_count > 0 for row in task_rows
+    )
+    project_created: dict[int, datetime] = {}
+    project_claimed: dict[int, datetime | None] = {}
+    for row in included:
+        project_created.setdefault(row.project_id, row.project_created_at)
+        if (
+            row.project_id not in project_claimed
+            or (
+                project_claimed[row.project_id] is None
+                and row.claimed_at is not None
+            )
+        ):
+            project_claimed[row.project_id] = row.claimed_at
     claim_waits = [
         value
-        for row in rows
-        if (value := calculate_duration_seconds(row.project_created_at, row.claimed_at))
+        for project_id, created in project_created.items()
+        if (
+            value := calculate_duration_seconds(
+                created,
+                project_claimed.get(project_id),
+            )
+        )
         is not None
     ]
     production_times = [
         value
-        for row in rows
+        for row in task_rows
         if (
             value := calculate_duration_seconds(
                 row.work_started_at or row.claimed_at,
@@ -164,23 +252,27 @@ def aggregate_report(
     ]
     end_to_end_times = [
         value
-        for row in approved
-        if (
-            value := calculate_duration_seconds(
+        for value in (
+            calculate_duration_seconds(
                 row.project_created_at,
                 row.approved_at,
             )
+            for row in approved
         )
-        is not None
+        if value is not None
     ]
     summary = SummaryMetrics(
         project_count=project_count,
-        task_count=len(rows),
+        task_count=len(task_rows),
         approved_task_count=len(approved),
         project_completion_rate=(
-            completed_project_count / project_count if project_count else 0.0
+            completed_project_count / project_count
+            if project_count
+            else 0.0
         ),
-        task_completion_rate=len(approved) / len(rows) if rows else 0.0,
+        task_completion_rate=(
+            len(approved) / len(task_rows) if task_rows else 0.0
+        ),
         final_image_count=final_image_count,
         average_images_per_project=(
             final_image_count / project_count if project_count else 0.0
@@ -188,7 +280,7 @@ def aggregate_report(
         active_user_count=len(
             {
                 row.assignee_id
-                for row in rows
+                for row in included
                 if row.assignee_id is not None
             }
         ),
@@ -211,15 +303,21 @@ def aggregate_report(
             if final_image_count
             else Decimal("0")
         ),
-        average_claim_wait_seconds=mean(claim_waits) if claim_waits else 0.0,
-        average_production_seconds=mean(production_times) if production_times else 0.0,
-        average_end_to_end_seconds=mean(end_to_end_times) if end_to_end_times else 0.0,
+        average_claim_wait_seconds=(
+            mean(claim_waits) if claim_waits else 0.0
+        ),
+        average_production_seconds=(
+            mean(production_times) if production_times else 0.0
+        ),
+        average_end_to_end_seconds=(
+            mean(end_to_end_times) if end_to_end_times else 0.0
+        ),
     )
     return ReportData(
-        rows=tuple(rows),
+        rows=tuple(included),
         summary=summary,
         by_project=_group(
-            rows,
+            included,
             lambda row: (
                 f"{row.project_scope}:{row.project_name}",
                 f"{PROJECT_SCOPE_LABELS.get(row.project_scope, row.project_scope)}"
@@ -227,7 +325,7 @@ def aggregate_report(
             ),
         ),
         by_user=_group(
-            rows,
+            included,
             lambda row: (
                 f"user:{row.assignee_id or 0}",
                 row.assignee_name or "未分配",
@@ -235,9 +333,12 @@ def aggregate_report(
         ),
         by_model=by_model or (),
         by_date=_group(
-            rows,
+            included,
             lambda row: _report_date(row, date_basis),
         ),
+        date_basis=date_basis,
+        excluded_task_count=excluded_task_count,
+        excluded_project_count=len(raw_project_ids - project_ids),
     )
 
 
@@ -245,11 +346,12 @@ def _report_date(
     row: ReportTaskRow,
     date_basis: str,
 ) -> tuple[str, str]:
-    value = (
-        row.approved_at
-        if date_basis == REPORT_DATE_COMPLETED
-        else row.project_created_at
-    )
+    if date_basis == REPORT_DATE_TASK_COMPLETED:
+        value = row.approved_at
+    elif date_basis == REPORT_DATE_PROJECT_COMPLETED:
+        value = row.project_completed_at
+    else:
+        value = row.project_created_at
     label = utc_naive_to_local(value).date().isoformat() if value else ""
     return label, label
 
@@ -262,16 +364,17 @@ def _group(rows: list[ReportTaskRow], key) -> tuple[GroupMetrics, ...]:
     result: list[GroupMetrics] = []
     for group_key in sorted(grouped):
         label, items = grouped[group_key]
+        task_items = [row for row in items if row.task_id is not None]
         approved = [
-            row for row in items if row.task_status == TASK_APPROVED
+            row for row in task_items if row.task_status == TASK_APPROVED
         ]
-        attempt_count = sum(row.attempt_count for row in items)
+        attempt_count = sum(row.attempt_count for row in task_items)
         successful_attempt_count = sum(
-            row.successful_attempt_count for row in items
+            row.successful_attempt_count for row in task_items
         )
         production_times = [
             value
-            for row in items
+            for row in task_items
             if (
                 value := calculate_duration_seconds(
                     row.work_started_at or row.claimed_at,
@@ -285,17 +388,17 @@ def _group(rows: list[ReportTaskRow], key) -> tuple[GroupMetrics, ...]:
                 key=group_key,
                 label=label,
                 project_count=len({row.project_id for row in items}),
-                task_count=len(items),
+                task_count=len(task_items),
                 approved_task_count=len(approved),
                 final_image_count=sum(
                     row.final_quantity for row in approved
                 ),
                 generated_image_count=sum(
-                    row.generated_image_count for row in items
+                    row.generated_image_count for row in task_items
                 ),
                 attempt_count=attempt_count,
                 failed_attempt_count=sum(
-                    row.failed_attempt_count for row in items
+                    row.failed_attempt_count for row in task_items
                 ),
                 generation_success_rate=(
                     successful_attempt_count / attempt_count
@@ -304,12 +407,14 @@ def _group(rows: list[ReportTaskRow], key) -> tuple[GroupMetrics, ...]:
                 ),
                 average_generation_attempts=(
                     attempt_count
-                    / sum(row.attempt_count > 0 for row in items)
-                    if any(row.attempt_count > 0 for row in items)
+                    / sum(row.attempt_count > 0 for row in task_items)
+                    if any(
+                        row.attempt_count > 0 for row in task_items
+                    )
                     else 0.0
                 ),
                 total_cost=sum(
-                    (row.generation_cost for row in items),
+                    (row.generation_cost for row in task_items),
                     Decimal("0"),
                 ),
                 average_production_seconds=(
@@ -322,6 +427,46 @@ def _group(rows: list[ReportTaskRow], key) -> tuple[GroupMetrics, ...]:
     return tuple(result)
 
 
+def aggregate_daily_projects(rows) -> tuple[DailyProjectMetrics, ...]:
+    grouped: dict[tuple[str, str], dict[str, int]] = {}
+    for row in rows:
+        created = utc_naive_to_local(row["created_at"]).date().isoformat()
+        project_name = row.get("project_name") or "(未命名)"
+        key = (created, project_name)
+        bucket = grouped.setdefault(
+            key,
+            {
+                "submitted": 0,
+                "completed": 0,
+                "skipped": 0,
+                "cancelled": 0,
+                "open": 0,
+            },
+        )
+        bucket["submitted"] += 1
+        status = row.get("status")
+        if status == PROJECT_COMPLETED:
+            bucket["completed"] += 1
+        elif status == PROJECT_SKIPPED:
+            bucket["skipped"] += 1
+        elif status == PROJECT_CANCELLED:
+            bucket["cancelled"] += 1
+        else:
+            bucket["open"] += 1
+    return tuple(
+        DailyProjectMetrics(
+            date=created,
+            project_name=project_name,
+            submitted=bucket["submitted"],
+            completed=bucket["completed"],
+            skipped=bucket["skipped"],
+            cancelled=bucket["cancelled"],
+            open_count=bucket["open"],
+        )
+        for (created, project_name), bucket in sorted(grouped.items())
+    )
+
+
 def export_report_excel(report: ReportData, path: Path) -> Path:
     workbook = Workbook()
     summary_sheet = workbook.active
@@ -329,24 +474,32 @@ def export_report_excel(report: ReportData, path: Path) -> Path:
     summary_sheet.append(["指标", "数值"])
     summary = report.summary
     summary_rows = (
-        ("总任务数", summary.project_count),
+        ("主任务数", summary.project_count),
         ("子任务数", summary.task_count),
-        ("已通过任务", summary.approved_task_count),
-        ("总任务完成率", summary.project_completion_rate),
-        ("子任务通过率", summary.task_completion_rate),
-        ("最终图片数", summary.final_image_count),
-        ("平均每项目成品图数", summary.average_images_per_project),
+        ("完成子任务数", summary.approved_task_count),
+        ("主任务完成率", summary.project_completion_rate),
+        ("子任务完成率", summary.task_completion_rate),
+        ("成品图总数", summary.final_image_count),
+        ("平均每主任务成品图", summary.average_images_per_project),
         ("参与作图AI人数", summary.active_user_count),
-        ("生成图片数", summary.generated_image_count),
+        ("AI生成图总数", summary.generated_image_count),
         ("生成轮次", summary.attempt_count),
         ("失败轮次", summary.failed_attempt_count),
         ("生成成功率", summary.generation_success_rate),
         ("平均生成轮次", summary.average_generation_attempts),
         ("总成本", float(summary.total_cost)),
-        ("每张最终图成本", float(summary.cost_per_final_image)),
+        ("每张成品图成本", float(summary.cost_per_final_image)),
         ("平均领取等待（小时）", summary.average_claim_wait_seconds / 3600),
         ("平均制作耗时（小时）", summary.average_production_seconds / 3600),
         ("平均端到端耗时（小时）", summary.average_end_to_end_seconds / 3600),
+        ("已排除取消/无需制作子任务数", report.excluded_task_count),
+        (
+            "统计口径",
+            REPORT_DATE_BASIS_LABELS.get(
+                report.date_basis,
+                report.date_basis,
+            ),
+        ),
     )
     for row in summary_rows:
         summary_sheet.append(list(row))
@@ -357,7 +510,8 @@ def export_report_excel(report: ReportData, path: Path) -> Path:
             "任务编码",
             "项目",
             "货号",
-            "总任务状态",
+            "主任务状态",
+            "任务类型",
             "子任务编码",
             "子任务状态",
             "运营",
@@ -366,15 +520,15 @@ def export_report_excel(report: ReportData, path: Path) -> Path:
             "模型",
             "服装图",
             "模特图",
-            "最终图片数",
+            "成品图数",
             "生成图片数",
             "生成轮次",
             "失败轮次",
             "生成成本",
-            "任务创建时间",
+            "主任务创建时间",
             "领取时间",
-            "提交验收时间",
-            "验收通过时间",
+            "提交时间",
+            "子任务完成时间",
         ]
     )
     for row in report.rows:
@@ -383,9 +537,23 @@ def export_report_excel(report: ReportData, path: Path) -> Path:
                 row.project_code,
                 row.project_name,
                 row.product_code,
-                row.project_status,
-                row.task_code,
-                row.task_status,
+                PROJECT_STATUS_LABELS.get(
+                    row.project_status,
+                    row.project_status,
+                ),
+                PROJECT_TASK_TYPE_LABELS.get(
+                    row.task_type,
+                    row.task_type,
+                ),
+                row.task_code or "—",
+                (
+                    TASK_STATUS_LABELS.get(
+                        row.task_status,
+                        row.task_status,
+                    )
+                    if row.task_id is not None
+                    else "已领取未配对"
+                ),
                 row.owner_name,
                 row.assignee_name,
                 row.provider_name or "自动/历史",
@@ -405,6 +573,7 @@ def export_report_excel(report: ReportData, path: Path) -> Path:
         )
 
     _append_group_sheet(workbook, "项目排行", report.by_project)
+    _append_daily_project_sheet(workbook, report.daily_projects)
     _append_group_sheet(workbook, "AI人员排行", report.by_user)
     _append_group_sheet(workbook, "供应商排行", report.by_model)
     _append_group_sheet(workbook, "每日趋势", report.by_date)
@@ -427,15 +596,51 @@ def export_report_excel(report: ReportData, path: Path) -> Path:
     return path
 
 
+def _append_daily_project_sheet(
+    workbook: Workbook,
+    rows: tuple[DailyProjectMetrics, ...],
+) -> None:
+    sheet = workbook.create_sheet("每日项目明细")
+    sheet.append(
+        [
+            "提交日期",
+            "项目",
+            "提交",
+            "已完成",
+            "无需制作",
+            "已取消",
+            "未完成/进行中",
+            "完成率",
+        ]
+    )
+    for row in rows:
+        sheet.append(
+            [
+                row.date,
+                row.project_name,
+                row.submitted,
+                row.completed,
+                row.skipped,
+                row.cancelled,
+                row.open_count,
+                row.completion_rate,
+            ]
+        )
+        sheet.cell(
+            row=sheet.max_row,
+            column=8,
+        ).number_format = "0.0%"
+
+
 def _append_group_sheet(workbook: Workbook, title: str, rows: tuple[GroupMetrics, ...]) -> None:
     sheet = workbook.create_sheet(title)
     sheet.append(
         [
             "分组",
-            "项目数",
-            "任务数",
-            "已通过任务",
-            "最终图片数",
+            "主任务数",
+            "子任务数",
+            "完成子任务数",
+            "成品图数",
             "生成图片数",
             "生成轮次",
             "失败轮次",

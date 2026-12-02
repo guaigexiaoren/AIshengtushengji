@@ -6,7 +6,12 @@ from pathlib import Path
 
 from yixin.constants import TASK_FAILED, TASK_SUCCESS
 from yixin.database import Database
-from yixin.paging import PageRequest, TaskQuery
+from yixin.paging import (
+    DEFAULT_PAGE_SIZE,
+    PAGE_SIZE_OPTIONS,
+    PageRequest,
+    TaskQuery,
+)
 
 
 class PagingQueryTests(unittest.TestCase):
@@ -110,6 +115,45 @@ class PagingQueryTests(unittest.TestCase):
             }
         self.assertIn("idx_tasks_created_id", index_names)
         self.assertIn("idx_tasks_status_created", index_names)
+
+    def test_default_page_size_and_finished_at_sort(self) -> None:
+        self.assertEqual(DEFAULT_PAGE_SIZE, 25)
+        self.assertEqual(PAGE_SIZE_OPTIONS, (25, 50, 75, 100))
+        with self.database.connection() as connection:
+            connection.execute(
+                "UPDATE tasks SET prompt = ?, finished_at = ? WHERE id = ?",
+                ("FINISH-ALPHA", "2026-10-02T01:00:00+00:00", 1),
+            )
+            connection.execute(
+                "UPDATE tasks SET prompt = ?, finished_at = ? WHERE id = ?",
+                ("FINISH-BETA", "2026-10-02T02:00:00+00:00", 2),
+            )
+        ascending = self.database.list_tasks_page(
+            TaskQuery(keyword="FINISH"),
+            PageRequest(
+                page=1,
+                page_size=10,
+                sort_field="finished_at",
+                sort_direction="asc",
+            ),
+        )
+        self.assertEqual(
+            [item["id"] for item in ascending.items],
+            [1, 2],
+        )
+        descending = self.database.list_tasks_page(
+            TaskQuery(keyword="FINISH"),
+            PageRequest(
+                page=1,
+                page_size=10,
+                sort_field="finished_at",
+                sort_direction="desc",
+            ),
+        )
+        self.assertEqual(
+            [item["id"] for item in descending.items],
+            [2, 1],
+        )
 
     def test_page_request_validation(self) -> None:
         with self.assertRaises(ValueError):
